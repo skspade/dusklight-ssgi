@@ -5,7 +5,7 @@
 // world. The visibility texture (1 = lit) comes from res/bend_sss.wgsl and matches the depth
 // snapshot's dimensions. Reversed-Z: sky / cleared pixels have depth 0 and are never shadowed.
 
-// Mirror of CompositeUniforms in src/mod.cpp (keep byte layouts identical; 128 bytes).
+// Mirror of CompositeUniforms in src/mod.cpp (keep byte layouts identical; 656 bytes).
 struct Uniforms {
     world_from_proj: mat4x4f,  // scene depth unproject (CameraService)
     camera_eye: vec3f,
@@ -16,8 +16,15 @@ struct Uniforms {
     facing_band: f32,          // n.l width over which a surface turns from unshadowed to shadowed
     fade_start: f32,           // world units; full strength below this camera distance
     fade_end: f32,             // world units; gone beyond this camera distance
-    debug_mode: u32,           // 0 = composite, 1 = applied shadow, 2 = edge mask, 3 = raw trace
+    debug_mode: u32,           // 0 = composite, 1 = applied shadow, 2 = edge mask, 3 = raw trace,
+                               // 4 = light markers
     has_normals: u32,          // 1 = scene_normal is the authored normal snapshot
+    marker_count: u32,         // light markers (debug_mode 4)
+    marker_pad0: u32,
+    marker_pad1: u32,
+    marker_pad2: u32,
+    markers: array<vec4f, 16>,      // pixel x, pixel y, core radius px, reach radius px
+    marker_info: array<vec4f, 16>,  // colour rgb, light NDC depth (reversed-Z)
 }
 
 @group(0) @binding(0) var scene_depth: texture_2d<f32>;
@@ -26,6 +33,36 @@ struct Uniforms {
 // GfxService's normal snapshot: view space, encoded xyz * 0.5 + 0.5, alpha 1 where usable. The
 // depth view stands in when there is none (has_normals = 0; never read then).
 @group(0) @binding(3) var scene_normal: texture_2d<f32>;
+// Colour snapshot for the Light Markers view; the depth view stands in otherwise (never read then).
+@group(0) @binding(4) var scene_color: texture_2d<f32>;
+
+// Light Markers: the game's point lights over a dimmed scene. A filled disc is a light in front of
+// the geometry at its pixel, a ring one hidden behind it; the thin circle is its reach (power).
+fn light_markers(uv: vec2f) -> vec4f {
+    let size = vec2i(textureDimensions(scene_color));
+    var rgb = textureLoad(scene_color, texel_at(uv, size), 0).rgb * 0.45;
+    let pixel = uv * vec2f(size);
+    let depth_size = vec2i(textureDimensions(scene_depth));
+    for (var i = 0u; i < min(uniforms.marker_count, 16u); i++) {
+        let m = uniforms.markers[i];
+        let info = uniforms.marker_info[i];
+        let d = distance(pixel, m.xy);
+        let scene = textureLoad(scene_depth,
+            clamp(vec2i(m.xy), vec2i(0), depth_size - 1i), 0).r;
+        let hidden = scene > info.w;
+        if abs(d - m.w) < 1.5 {
+            rgb = mix(rgb, info.rgb, 0.7);
+        }
+        if hidden {
+            if abs(d - m.z) < 2.5 {
+                rgb = info.rgb;
+            }
+        } else if d < m.z {
+            rgb = select(info.rgb, vec3f(1.0), d < m.z * 0.4);
+        }
+    }
+    return vec4f(rgb, 1.0);
+}
 
 struct VertexOutput {
     @builtin(position) position: vec4f,
@@ -47,6 +84,9 @@ fn texel_at(uv: vec2f, size: vec2i) -> vec2i {
 
 @fragment
 fn fs_main(in: VertexOutput) -> @location(0) vec4f {
+    if uniforms.debug_mode == 4u {
+        return light_markers(in.uv);
+    }
     let visibility = textureLoad(
         screen_shadow, texel_at(in.uv, vec2i(textureDimensions(screen_shadow))), 0).r;
     if uniforms.debug_mode == 2u || uniforms.debug_mode == 3u {

@@ -18,6 +18,7 @@
 #include "bend_sss_cpu.h"
 
 #include "d/d_com_inf_game.h"
+#include "d/actor/d_a_player.h"
 #include "d/d_kankyo.h"
 #include "mods/service.hpp"
 #include "mods/svc/camera.h"
@@ -71,6 +72,7 @@ ConfigVarHandle g_cvarFacingOnly = 0;
 ConfigVarHandle g_cvarTerminator = 0;
 ConfigVarHandle g_cvarLightLog = 0;
 ConfigVarHandle g_cvarDaytimeOverride = 0;
+ConfigVarHandle g_cvarLightSurvey = 0;
 ConfigVarHandle g_cvarDebugView = 0;
 
 GfxComputeTypeHandle g_computeType = 0;
@@ -150,8 +152,13 @@ struct CompositeUniforms {
     float fade_end;
     uint32_t debug_mode;
     uint32_t has_normals;
+    // Light Markers debug view (debug_mode 4): projected game point lights.
+    uint32_t marker_count;
+    uint32_t marker_pad[3];
+    float markers[16][4];      // pixel x, pixel y, core radius px, reach radius px
+    float marker_info[16][4];  // colour rgb (peak-normalized), light NDC depth
 };
-static_assert(sizeof(CompositeUniforms) == 128);
+static_assert(sizeof(CompositeUniforms) == 656);
 static_assert(sizeof(CompositeUniforms) % 16 == 0);
 
 struct ComputePayload {
@@ -169,6 +176,7 @@ struct DrawPayload {
     WGPUTextureView sceneDepth;    // frame-pooled
     WGPUTextureView screenShadow;  // mod-owned visibility target
     WGPUTextureView sceneNormal;   // frame-pooled normal snapshot, or the depth view as a stand-in
+    WGPUTextureView sceneColor;    // frame-pooled colour snapshot (Light Markers), else depth view
     uint32_t uniform_offset;
     uint32_t uniform_size;
     uint32_t debug_view;
@@ -564,12 +572,12 @@ void on_draw(
         data.debug_view != 0 ? g_compositeDebugPipeline : g_compositePipeline;
     WGPUBindGroupLayout layout = data.debug_view != 0 ? g_compositeDebugLayout : g_compositeLayout;
     if (data.sceneDepth == nullptr || data.screenShadow == nullptr || data.sceneNormal == nullptr ||
-        pipeline == nullptr)
+        data.sceneColor == nullptr || pipeline == nullptr)
     {
         return;
     }
-    WGPUBindGroupEntry entries[4] = {WGPU_BIND_GROUP_ENTRY_INIT, WGPU_BIND_GROUP_ENTRY_INIT,
-        WGPU_BIND_GROUP_ENTRY_INIT, WGPU_BIND_GROUP_ENTRY_INIT};
+    WGPUBindGroupEntry entries[5] = {WGPU_BIND_GROUP_ENTRY_INIT, WGPU_BIND_GROUP_ENTRY_INIT,
+        WGPU_BIND_GROUP_ENTRY_INIT, WGPU_BIND_GROUP_ENTRY_INIT, WGPU_BIND_GROUP_ENTRY_INIT};
     entries[0].binding = 0;
     entries[0].textureView = data.sceneDepth;
     entries[1].binding = 1;
@@ -580,9 +588,11 @@ void on_draw(
     entries[2].size = data.uniform_size;
     entries[3].binding = 3;
     entries[3].textureView = data.sceneNormal;
+    entries[4].binding = 4;
+    entries[4].textureView = data.sceneColor;
     WGPUBindGroupDescriptor bindGroupDesc = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
     bindGroupDesc.layout = layout;
-    bindGroupDesc.entryCount = 4;
+    bindGroupDesc.entryCount = 5;
     bindGroupDesc.entries = entries;
     WGPUBindGroup bindGroup = wgpuDeviceCreateBindGroup(ctx->device, &bindGroupDesc);
     if (bindGroup == nullptr) {
@@ -596,12 +606,183 @@ void on_draw(
 
 // ---- Game thread --------------------------------------------------------------------------------
 
+// ---- Point-light survey (diagnostic) -------------------------------------------------------------
+// The game keeps every active point light in g_env_light.pointlight[100]: the stage file's lights
+// (plight_set, up to 30 per room) and the ones objects register through dKy_plight_set (torches,
+// candles, fires, bombs, the lantern). Effect lights are in efplight[5]. Indoors the game picks
+// one of them as the light for its own actor shadow and stores it in field_0x10a0. This survey
+// logs that list and can mark it on screen, to see whether interiors have lights to trace from.
+
+struct SurveyLight {
+    const LIGHT_INFLUENCE* light;
+    bool effect;
+    int slot;
+};
+
+int collect_lights(SurveyLight* out, int capacity) {
+    const dScnKy_env_light_c* env = dKy_getEnvlight();
+    int count = 0;
+    const auto add = [&](const LIGHT_INFLUENCE* light, bool effect, int slot) {
+        if (light == nullptr || count >= capacity) {
+            return;
+        }
+        const cXyz& p = light->mPosition;
+        if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) {
+            return;
+        }
+        out[count++] = SurveyLight{light, effect, slot};
+    };
+    for (int i = 0; i < 100; ++i) {
+        add(env->pointlight[i], false, i);
+    }
+    for (int i = 0; i < 5; ++i) {
+        add(env->efplight[i], true, i);
+    }
+    return count;
+}
+
+// Projects a world point; false when it is behind the camera.
+bool project_point(const CameraInfo& camera, const cXyz& p, uint32_t width, uint32_t height,
+    float& outX, float& outY, float& outDepth, float& outW) {
+    const float* m = camera.proj_from_world;
+    float clip[4];
+    for (int r = 0; r < 4; ++r) {
+        clip[r] = m[0 * 4 + r] * p.x + m[1 * 4 + r] * p.y + m[2 * 4 + r] * p.z + m[3 * 4 + r];
+    }
+    if (!(clip[3] > 1.0e-3f)) {
+        return false;
+    }
+    outX = (clip[0] / clip[3] * 0.5f + 0.5f) * static_cast<float>(width);
+    outY = (clip[1] / clip[3] * -0.5f + 0.5f) * static_cast<float>(height);
+    outDepth = clip[2] / clip[3];
+    outW = clip[3];
+    return true;
+}
+
+uint32_t g_surveyFingerprint = 0;
+uint64_t g_surveyFrames = 0;
+uint32_t g_lastWidth = 2560;  // last resolved render size, for the survey log's screen positions
+uint32_t g_lastHeight = 1440;
+
+void log_light_survey(const CameraInfo& camera, uint32_t width, uint32_t height, bool force) {
+    SurveyLight lights[105];
+    const int count = collect_lights(lights, 105);
+    const char* stage = dComIfGp_getStartStageName();
+    const int room = dComIfGp_roomControl_getStayNo();
+    // Re-log when the stage, room or set of lights changes.
+    uint32_t fingerprint = 2166136261u;
+    const auto mix = [&](uint32_t v) { fingerprint = (fingerprint ^ v) * 16777619u; };
+    for (const char* c = stage; c != nullptr && *c != 0; ++c) {
+        mix(static_cast<uint8_t>(*c));
+    }
+    mix(static_cast<uint32_t>(room));
+    for (int i = 0; i < count; ++i) {
+        mix(static_cast<uint32_t>(lights[i].slot + (lights[i].effect ? 1000 : 0)));
+    }
+    if (!force && fingerprint == g_surveyFingerprint) {
+        return;
+    }
+    g_surveyFingerprint = fingerprint;
+
+    const dScnKy_env_light_c* env = dKy_getEnvlight();
+    cXyz link{0.0f, 0.0f, 0.0f};
+    const daPy_py_c* player = dComIfGp_getLinkPlayer();
+    if (player != nullptr) {
+        link = player->current.pos;
+    }
+    char msg[512];
+    std::snprintf(msg, sizeof(msg),
+        "light survey: stage %s room %d %s; %d lights (%d stage-file entries); game shadow light "
+        "(%.0f, %.0f, %.0f) mode %u; Link (%.0f, %.0f, %.0f)",
+        stage != nullptr ? stage : "?", room, indoors() ? "indoor" : "outdoor", count,
+        dComIfGp_getStagePlightNumInfo(), static_cast<double>(env->field_0x10a0.x),
+        static_cast<double>(env->field_0x10a0.y), static_cast<double>(env->field_0x10a0.z),
+        static_cast<unsigned>(env->shadow_mode), static_cast<double>(link.x),
+        static_cast<double>(link.y), static_cast<double>(link.z));
+    svc_log->info(mod_ctx, msg);
+    for (int i = 0; i < count; ++i) {
+        const LIGHT_INFLUENCE& l = *lights[i].light;
+        const float dx = l.mPosition.x - link.x;
+        const float dy = l.mPosition.y - link.y;
+        const float dz = l.mPosition.z - link.z;
+        float sx = 0.0f, sy = 0.0f, sd = 0.0f, sw = 0.0f;
+        const bool onScreen = project_point(camera, l.mPosition, width, height, sx, sy, sd, sw) &&
+                              sx >= 0.0f && sy >= 0.0f && sx < static_cast<float>(width) &&
+                              sy < static_cast<float>(height);
+        std::snprintf(msg, sizeof(msg),
+            "  %s[%d] index %d pos (%.0f, %.0f, %.0f) colour (%d, %d, %d) power %.0f fluctuation "
+            "%.0f, %.0f from Link, %s (%.0f, %.0f)",
+            lights[i].effect ? "effect" : "point", lights[i].slot, l.mIndex,
+            static_cast<double>(l.mPosition.x), static_cast<double>(l.mPosition.y),
+            static_cast<double>(l.mPosition.z), l.mColor.r, l.mColor.g, l.mColor.b,
+            static_cast<double>(l.mPow), static_cast<double>(l.mFluctuation),
+            static_cast<double>(std::sqrt(dx * dx + dy * dy + dz * dz)),
+            onScreen ? "on screen" : "off screen", static_cast<double>(sx),
+            static_cast<double>(sy));
+        svc_log->info(mod_ctx, msg);
+    }
+}
+
+// Light Markers debug view: the game's point lights projected over a dimmed colour snapshot.
+void push_light_markers(const CameraInfo& camera) {
+    GfxResolveDesc resolveDesc = GFX_RESOLVE_DESC_INIT;
+    resolveDesc.color = true;
+    resolveDesc.depth = true;
+    GfxResolvedTargets resolved = GFX_RESOLVED_TARGETS_INIT;
+    if (svc_gfx->resolve_pass(mod_ctx, &resolveDesc, &resolved) != MOD_OK ||
+        resolved.depth == nullptr || resolved.color == nullptr || resolved.width < 64 ||
+        resolved.height < 64)
+    {
+        return;
+    }
+    g_lastWidth = resolved.width;
+    g_lastHeight = resolved.height;
+    CompositeUniforms uniforms{};
+    std::memcpy(uniforms.world_from_proj, camera.world_from_proj, sizeof(uniforms.world_from_proj));
+    std::memcpy(uniforms.camera_eye, camera.eye, sizeof(uniforms.camera_eye));
+    uniforms.debug_mode = 4;
+    SurveyLight lights[105];
+    const int count = collect_lights(lights, 105);
+    const float focal = camera.proj_from_view[1 * 4 + 1] * 0.5f * static_cast<float>(resolved.height);
+    uint32_t markers = 0;
+    for (int i = 0; i < count && markers < 16; ++i) {
+        const LIGHT_INFLUENCE& l = *lights[i].light;
+        float sx, sy, sd, sw;
+        if (!project_point(camera, l.mPosition, resolved.width, resolved.height, sx, sy, sd, sw)) {
+            continue;
+        }
+        uniforms.markers[markers][0] = sx;
+        uniforms.markers[markers][1] = sy;
+        uniforms.markers[markers][2] = lights[i].effect ? 14.0f : 10.0f;
+        uniforms.markers[markers][3] = std::min(std::max(l.mPow, 0.0f) * focal / sw, 20000.0f);
+        const float r = std::max<float>(l.mColor.r, 0.0f);
+        const float g = std::max<float>(l.mColor.g, 0.0f);
+        const float b = std::max<float>(l.mColor.b, 0.0f);
+        const float peak = std::max(std::max(r, g), std::max(b, 1.0f));
+        uniforms.marker_info[markers][0] = r / peak;
+        uniforms.marker_info[markers][1] = g / peak;
+        uniforms.marker_info[markers][2] = b / peak;
+        uniforms.marker_info[markers][3] = sd;
+        ++markers;
+    }
+    uniforms.marker_count = markers;
+    GfxRange uniformRange{0, 0};
+    if (svc_gfx->push_uniform(mod_ctx, &uniforms, sizeof(uniforms), &uniformRange) != MOD_OK) {
+        return;
+    }
+    g_pendingDebugDraw = DrawPayload{resolved.depth, resolved.depth, resolved.depth, resolved.color,
+        uniformRange.offset, uniformRange.size, 4u};
+    g_debugDrawPending = true;
+}
+
 // Pushes the Bend dispatches for this frame. False = nothing was traced.
 bool push_trace(const GfxResolvedTargets& resolved, const CameraInfo& camera,
     const float dirToLight[3], uint32_t debugView) {
     if (!ensure_target(resolved.width, resolved.height)) {
         return false;
     }
+    g_lastWidth = resolved.width;
+    g_lastHeight = resolved.height;
     // Homogeneous light coordinate: proj_from_world x (direction toward the light, 0). A
     // directional light is a point at infinity (column-major, column vectors, so w = 0 drops the
     // fourth column).
@@ -695,6 +876,20 @@ void on_scene_after_opaque(ModContext*, const GfxStageContext* stageCtx, void*) 
         g_loggedIndoor = true;
         svc_log->info(mod_ctx, inside ? "indoor stage" : "outdoor stage");
     }
+    CameraInfo camera = CAMERA_INFO_INIT;
+    if (svc_camera->get_camera(mod_ctx, stageCtx->game_view, &camera) != MOD_OK) {
+        return;
+    }
+    const int64_t requestedDebug = get_int_option(g_cvarDebugView, 0);
+    if (get_bool_option(g_cvarLightSurvey, false) || requestedDebug == 4) {
+        // Screen positions in the log use the last resolved size (the render size).
+        ++g_surveyFrames;
+        log_light_survey(camera, g_lastWidth, g_lastHeight, g_surveyFrames % 600 == 300);
+    }
+    if (requestedDebug == 4) {
+        push_light_markers(camera);
+        return;
+    }
     if (inside && get_bool_option(g_cvarIndoorDisable, true)) {
         return;
     }
@@ -702,10 +897,6 @@ void on_scene_after_opaque(ModContext*, const GfxStageContext* stageCtx, void*) 
     float fade = 0.0f;
     bool moon = false;
     if (!compute_light(dirToLight, fade, moon)) {
-        return;
-    }
-    CameraInfo camera = CAMERA_INFO_INIT;
-    if (svc_camera->get_camera(mod_ctx, stageCtx->game_view, &camera) != MOD_OK) {
         return;
     }
 
@@ -725,7 +916,7 @@ void on_scene_after_opaque(ModContext*, const GfxStageContext* stageCtx, void*) 
     }
     const WGPUTextureView sceneNormal = facingOnly ? gfx_compat::resolved_normal(resolved) : nullptr;
     const uint32_t debugView =
-        static_cast<uint32_t>(std::clamp<int64_t>(get_int_option(g_cvarDebugView, 0), 0, 3));
+        static_cast<uint32_t>(std::clamp<int64_t>(requestedDebug, 0, 3));
     if (!push_trace(resolved, camera, dirToLight, debugView)) {
         return;
     }
@@ -798,7 +989,7 @@ void on_scene_after_opaque(ModContext*, const GfxStageContext* stageCtx, void*) 
         return;
     }
     const DrawPayload drawPayload{resolved.depth, g_target.view,
-        sceneNormal != nullptr ? sceneNormal : resolved.depth, uniformRange.offset,
+        sceneNormal != nullptr ? sceneNormal : resolved.depth, resolved.depth, uniformRange.offset,
         uniformRange.size, debugView};
     if (debugView != 0) {
         g_pendingDebugDraw = drawPayload;
@@ -920,11 +1111,15 @@ ModResult build_controls_tab(
         300000, 500, nullptr);
 
     svc_ui->pane_add_section(mod_ctx, right, "Debug");
-    static const char* kDebugOptions[] = {"Off", "Shadow Mask", "Edge Mask", "Raw Trace"};
+    static const char* kDebugOptions[] = {
+        "Off", "Shadow Mask", "Edge Mask", "Raw Trace", "Light Markers"};
     add_select(right, "Debug View", g_cvarDebugView,
         "Shadow Mask: the darkening actually applied (white = none). Edge Mask: the trace's edge "
         "detection. Raw Trace: the traced visibility before the sunlit-surface and distance fades.",
-        kDebugOptions, 4);
+        kDebugOptions, 5);
+    add_toggle(right, "Light Survey", g_cvarLightSurvey,
+        "Logs the game's point lights (position, colour, power) whenever the room or the set of "
+        "lights changes. Light Markers draws them on screen, indoors too.");
     add_toggle(right, "Light Log", g_cvarLightLog,
         "Writes the sun or moon direction to the log every 600 frames.");
     add_number(right, "Daytime Override", g_cvarDaytimeOverride,
@@ -1018,6 +1213,7 @@ MOD_EXPORT ModResult mod_initialize(ModError* error) {
         {"indoorDisable", true, &g_cvarIndoorDisable},
         {"facingOnly", true, &g_cvarFacingOnly},
         {"lightLog", false, &g_cvarLightLog},
+        {"lightSurvey", false, &g_cvarLightSurvey},
     };
     for (const auto& opt : boolOptions) {
         result = register_bool_option(opt.name, opt.defaultValue, *opt.handle, error);
@@ -1121,6 +1317,9 @@ MOD_EXPORT ModResult mod_shutdown(ModError*) {
     g_cvarDistanceFade = g_cvarFadeStart = g_cvarFadeEnd = g_cvarTint = 0;
     g_cvarIndoorDisable = g_cvarDebugView = 0;
     g_cvarFacingOnly = g_cvarTerminator = g_cvarLightLog = g_cvarDaytimeOverride = 0;
+    g_cvarLightSurvey = 0;
+    g_surveyFingerprint = 0;
+    g_surveyFrames = 0;
     g_computeType = 0;
     g_drawType = 0;
     g_afterOpaqueHook = g_afterHudHook = 0;

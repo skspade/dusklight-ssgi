@@ -72,7 +72,8 @@ composite.
 | `ignoreEdges` | off | |
 | `bias` | 0 % | receiver bias; blunt |
 | `distanceFade`, `fadeStart`, `fadeEnd` | on, 8000, 25000 | world units from the camera |
-| `debugMode` | 0 | 1 = Shadow Mask, 2 = Edge Mask, 3 = Raw Trace |
+| `debugMode` | 0 | 1 = Shadow Mask, 2 = Edge Mask, 3 = Raw Trace, 4 = Light Markers |
+| `lightSurvey` | off | log the game's point lights on every room or light-set change |
 
 ## Tuning notes (2026-11-28, 2560×1440)
 
@@ -88,3 +89,24 @@ defaults 6.5%, length 60 + thickness 200 10.2%, thickness 500 9.7% (no gain).
 log showed it going from facing away from the sun to facing toward it. Capture at 25 s or later,
 otherwise view-space reasoning about the light is wrong. The light direction itself is correct.
 Bend's trace and the authored-normal gate agree on it once the camera has settled.
+
+## Point-light survey (diagnostic, for indoor shadows)
+
+The question is whether interiors have light sources that indoor contact shadows could trace from.
+The game keeps every active point light in `g_env_light.pointlight[100]` (`LIGHT_INFLUENCE`:
+position, colour, power, fluctuation). These come from two places:
+
+- **The stage file:** `plight_set` in `d_kankyo.cpp` loads up to 30 per room.
+- **Objects:** torches, candles, fires, bombs and the lantern register through `dKy_plight_set`.
+
+Effect lights are in `efplight[5]`. Indoors, the game copies one of them into `field_0x10a0` as the
+light for its own actor shadow (`dKy_setLight_nowroom` area, `d_kankyo.cpp`).
+
+- **Light Survey** (`lightSurvey`) logs the list on every change of stage, room or light set. The
+  log gives each light's position, colour, power, distance from Link and screen position, plus the
+  game's shadow-light position and `shadow_mode`.
+- **Light Markers** (debug view 4) draws the lights over a dimmed colour snapshot, indoors too:
+  - a filled disc for a light in front of the geometry at its pixel;
+  - a ring for a hidden light;
+  - a thin circle for its reach, taking `power` as a world radius. That reading of `power` is an
+    unverified assumption.
