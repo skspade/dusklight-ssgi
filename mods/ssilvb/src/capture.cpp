@@ -42,6 +42,8 @@ WGPUTexture rawFrame = nullptr, filteredFrame = nullptr;
 std::atomic<bool> failed = false;
 WGPUQuerySet queries = nullptr;
 WGPUBuffer resolvedTimes = nullptr;
+constexpr uint64_t timesSize = StageCount * sizeof(uint64_t);
+bool timedFrame = false; // render worker only
 struct Plane {
   uint32_t width, height, stride;
   size_t offset;
@@ -257,12 +259,22 @@ void drain() {
         error("cannot write sample phase");
     }
     if (bytes && queries) {
-      uint64_t times[2];
+      uint64_t times[StageCount];
       std::memcpy(times, bytes + pending.timeOffset, sizeof(times));
-      if (times[1] > times[0]) {
+      if (times[StageEnd] > times[StageStart]) {
         std::ofstream out(directory / "gpu.csv", std::ios::app);
-        out << pending.frame << ',' << (times[1] - times[0]) * 1e-6 << '\n';
-        if (!out)
+        out << pending.frame << ','
+            << (times[StageEnd] - times[StageStart]) * 1e-6 << '\n';
+        // Milliseconds from Start to each later boundary; -1 marks a boundary not written.
+        std::ofstream stages(directory / "gpu_stages.csv", std::ios::app);
+        stages << pending.frame;
+        for (int i = StageResolved; i < StageCount; ++i)
+          stages << ','
+                 << (times[i] >= times[StageStart] && times[i] != 0
+                         ? (times[i] - times[StageStart]) * 1e-6
+                         : -1.0);
+        stages << '\n';
+        if (!out || !stages)
           error("cannot write GPU times");
       }
     }
@@ -286,16 +298,16 @@ void record(ModContext *, const GfxComputeContext *ctx, const void *bytes,
   }
   if (p.cmd == Command::Start) {
     drain();
-    if (queries)
-      wgpuCommandEncoderWriteTimestamp(ctx->encoder, queries, 0);
+    timedFrame = queries != nullptr;
+    stage(ctx->encoder, StageStart);
     return;
   }
   if (p.cmd == Command::End) {
-    if (queries) {
-      wgpuCommandEncoderWriteTimestamp(ctx->encoder, queries, 1);
-      wgpuCommandEncoderResolveQuerySet(ctx->encoder, queries, 0, 2,
+    stage(ctx->encoder, StageEnd);
+    if (timedFrame)
+      wgpuCommandEncoderResolveQuerySet(ctx->encoder, queries, 0, StageCount,
                                         resolvedTimes, 0);
-    }
+    timedFrame = false;
     return;
   }
   if (failed)
@@ -321,7 +333,7 @@ void record(ModContext *, const GfxComputeContext *ctx, const void *bytes,
   pending.timeOffset = total;
   pending.frame = p.frame;
   pending.phase = p.phase;
-  pending.buffer = buffer(ctx->device, total + 16,
+  pending.buffer = buffer(ctx->device, total + timesSize,
                           WGPUBufferUsage_CopyDst | WGPUBufferUsage_MapRead);
   if (!pending.buffer) {
     error("no readback buffer");
@@ -340,7 +352,7 @@ void record(ModContext *, const GfxComputeContext *ctx, const void *bytes,
   }
   if (queries)
     wgpuCommandEncoderCopyBufferToBuffer(ctx->encoder, resolvedTimes, 0,
-                                         pending.buffer, total, 16);
+                                         pending.buffer, total, timesSize);
 }
 
 void queue(Command cmd, WGPUTexture final = nullptr) {
@@ -382,10 +394,11 @@ ModResult initialize(const GfxDeviceInfo &device, ConfigVarHandle setting) {
   if (wgpuDeviceHasFeature(gpu.device, WGPUFeatureName_TimestampQuery)) {
     WGPUQuerySetDescriptor d = WGPU_QUERY_SET_DESCRIPTOR_INIT;
     d.type = WGPUQueryType_Timestamp;
-    d.count = 2;
+    d.count = StageCount;
     queries = wgpuDeviceCreateQuerySet(gpu.device, &d);
-    resolvedTimes = buffer(
-        gpu.device, 16, WGPUBufferUsage_QueryResolve | WGPUBufferUsage_CopySrc);
+    resolvedTimes =
+        buffer(gpu.device, timesSize,
+               WGPUBufferUsage_QueryResolve | WGPUBufferUsage_CopySrc);
   }
   GfxComputeTypeDesc c = GFX_COMPUTE_TYPE_DESC_INIT;
   c.label = "SSILVB capture";
@@ -423,6 +436,11 @@ void after_composite(WGPUTexture raw, WGPUTexture filtered, bool comparable,
   jitterPhase = phase;
   if (selected(frame))
     queue(Command::End);
+}
+bool timing() { return timedFrame; }
+void stage(WGPUCommandEncoder encoder, Stage s) {
+  if (timedFrame)
+    wgpuCommandEncoderWriteTimestamp(encoder, queries, s);
 }
 void shutdown() {
   if (pending.buffer)

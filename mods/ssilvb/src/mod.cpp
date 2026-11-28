@@ -917,7 +917,20 @@ void on_compute(
 
     WGPUComputePassDescriptor passDesc = WGPU_COMPUTE_PASS_DESCRIPTOR_INIT;
     passDesc.label = {"SSILVB chain", WGPU_STRLEN};
+    // Timed capture frames end the pass at each stage boundary and timestamp it. Other frames,
+    // including all gameplay, keep the whole chain in one pass.
+    const bool stageTiming = capture::timing();
+    capture::stage(ctx->encoder, capture::StageResolved);
     WGPUComputePassEncoder pass = wgpuCommandEncoderBeginComputePass(ctx->encoder, &passDesc);
+    auto stageBoundary = [&](capture::Stage stage) {
+        if (!stageTiming) {
+            return;
+        }
+        wgpuComputePassEncoderEnd(pass);
+        wgpuComputePassEncoderRelease(pass);
+        capture::stage(ctx->encoder, stage);
+        pass = wgpuCommandEncoderBeginComputePass(ctx->encoder, &passDesc);
+    };
     // Each preprocess workgroup covers 16x16 MIP-0 texels (8x8 invocations, 2x2 texels each).
     wgpuComputePassEncoderSetPipeline(pass, g_preprocessPipeline);
     wgpuComputePassEncoderSetBindGroup(pass, 0, preprocessGroup, 0, nullptr);
@@ -927,6 +940,7 @@ void on_compute(
     wgpuComputePassEncoderSetBindGroup(pass, 0, mip4Group, 0, nullptr);
     wgpuComputePassEncoderDispatchWorkgroups(pass, div_ceil(std::max(width >> 4, 1u), 8),
         div_ceil(std::max(height >> 4, 1u), 8), 1);
+    stageBoundary(capture::StageDepth);
     if ((data.run_gi & 1u) != 0u) {
         wgpuComputePassEncoderSetPipeline(pass, g_colorMip0Pipeline);
         wgpuComputePassEncoderSetBindGroup(pass, 0, colorMip0Group, 0, nullptr);
@@ -954,10 +968,12 @@ void on_compute(
             wgpuComputePassEncoderDispatchWorkgroups(pass, 1, 1, 1);
         }
     }
+    stageBoundary(capture::StageColor);
     wgpuComputePassEncoderSetPipeline(pass, g_ssilvbPipeline);
     wgpuComputePassEncoderSetBindGroup(pass, 0, ssilvbGroup, 0, nullptr);
     wgpuComputePassEncoderDispatchWorkgroups(
         pass, div_ceil(width, 8), div_ceil(height, 8), 1);
+    stageBoundary(capture::StageMarch);
     if (denoisePasses > 0) {
         wgpuComputePassEncoderSetPipeline(pass, g_denoisePipeline);
         for (uint32_t i = 0; i < denoisePasses; ++i) {
@@ -966,6 +982,7 @@ void on_compute(
                 pass, div_ceil(width, 8), div_ceil(height, 8), 1);
         }
     }
+    stageBoundary(capture::StageDenoise);
     if (temporalGroup != nullptr) {
         // The temporal pass runs at full render resolution (it reconstructs the half-res estimate
         // into the full-res history).
@@ -976,6 +993,7 @@ void on_compute(
     }
     wgpuComputePassEncoderEnd(pass);
     wgpuComputePassEncoderRelease(pass);
+    capture::stage(ctx->encoder, capture::StageTemporal);
 
     release(preprocessGroup);
     release(mip4Group);
