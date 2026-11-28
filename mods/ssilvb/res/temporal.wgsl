@@ -176,11 +176,14 @@ fn sample_history(uv: vec2f, expected_z: f32) -> HistorySample {
     return HistorySample(sum / max(coverage, 1e-6), coverage);
 }
 
-// One full-resolution output pixel. `covered` marks the pixel holding this frame's fresh
-// half-res sample at texel `hc`; `nmean` and `nsigma` are that texel's 3x3 neighborhood
-// statistics, which only covered pixels use.
-fn resolve_pixel(p: vec2<i32>, covered: bool, hc: vec2<i32>, nmean: vec4f, nsigma: vec4f) {
+@compute
+@workgroup_size(8, 8, 1)
+fn temporal_accumulate(@builtin(global_invocation_id) global_id: vec3<u32>) {
     let fs = full_size();
+    let p = vec2<i32>(global_id.xy);
+    if p.x >= i32(fs.x) || p.y >= i32(fs.y) {
+        return;
+    }
     let uv = (vec2f(p) + 0.5) / fs;
 
     let rd = textureLoad(raw_depth, clamp(p, vec2<i32>(0i), vec2<i32>(fs) - 1i), 0i).r;
@@ -193,12 +196,34 @@ fn resolve_pixel(p: vec2<i32>, covered: bool, hc: vec2<i32>, nmean: vec4f, nsigm
     let view_pos = reconstruct_view_space_position(rd, uv);
     var rejected = true;
 
+    let taau = uniforms.depth_scale.x >= 1.5;
+    let hc = select(p, p / vec2<i32>(2i), taau); // half-res texel this pixel maps to
+    let jit = taau_jitter();
+    // "Covered" = this pixel has a genuine fresh half-res sample this frame (always, at full res;
+    // the jittered pixel, in half-res upsampling). Uncovered pixels carry history forward and only
+    // fall back to the spatial upscale when there is no valid history to keep.
+    let covered = !taau || ((p.x & 1i) == jit.x && (p.y & 1i) == jit.y);
     var cur: vec4f;
     if covered {
         cur = load_gi(hc);
     } else {
         cur = upscale_gi(uv, rd);
     }
+
+    // Local per-channel statistics from the chain-res neighborhood size the clamp band (applied
+    // only to covered pixels, where `cur` is a real sample; clamping an uncovered pixel against
+    // the coarse half-res distribution would erase the very detail the upsampler reconstructs).
+    var msum = vec4f(0.0);
+    var m2 = vec4f(0.0);
+    for (var dy = -1; dy <= 1; dy += 1) {
+        for (var dx = -1; dx <= 1; dx += 1) {
+            let s = load_gi(hc + vec2<i32>(dx, dy));
+            msum += s;
+            m2 += s * s;
+        }
+    }
+    let nmean = msum / 9.0;
+    let nsigma = max(sqrt(max(m2 / 9.0 - nmean * nmean, vec4f(0.0))), vec4f(0.015));
 
     var out_value = cur;
     if (uniforms.flags & 2u) != 0u {
@@ -237,54 +262,4 @@ fn resolve_pixel(p: vec2<i32>, covered: bool, hc: vec2<i32>, nmean: vec4f, nsigm
     let stored = clamp(out_value, vec4f(0.0), vec4f(4.0, 4.0, 4.0, 1.0));
     textureStore(history_color_out, p, stored);
     textureStore(history_depth_out, p, vec4f(select(-view_pos.z, view_pos.z, rejected), 0.0, 0.0, 0.0));
-}
-
-
-// 3x3 per-channel statistics of the chain-res estimate around texel `hc`.
-struct Neighborhood {
-    mean: vec4f,
-    sigma: vec4f,
-}
-fn neighborhood(hc: vec2<i32>) -> Neighborhood {
-    // Local per-channel statistics from the chain-res neighborhood size the clamp band (applied
-    // only to covered pixels, where `cur` is a real sample; clamping an uncovered pixel against
-    // the coarse half-res distribution would erase the very detail the upsampler reconstructs).
-    var msum = vec4f(0.0);
-    var m2 = vec4f(0.0);
-    for (var dy = -1; dy <= 1; dy += 1) {
-        for (var dx = -1; dx <= 1; dx += 1) {
-            let s = load_gi(hc + vec2<i32>(dx, dy));
-            msum += s;
-            m2 += s * s;
-        }
-    }
-    let mean = msum / 9.0;
-    let sigma = max(sqrt(max(m2 / 9.0 - mean * mean, vec4f(0.0))), vec4f(0.015));
-
-    return Neighborhood(mean, sigma);
-}
-
-// Half-res mode runs one invocation per chain texel and resolves its 2x2 full-res quad: the
-// neighborhood statistics load once per quad, and every invocation takes the same covered branch
-// for each quad position (the jitter phase is uniform), so the covered and uncovered paths never
-// diverge within a wave. Full-res mode runs one invocation per pixel, all covered. Either way the
-// dispatch covers the chain size.
-@compute
-@workgroup_size(8, 8, 1)
-fn temporal_accumulate(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let hc = vec2<i32>(global_id.xy);
-    if hc.x >= i32(uniforms.size.x) || hc.y >= i32(uniforms.size.y) {
-        return;
-    }
-    // Every covered pixel clamps against the statistics of its own texel, which is hc in both modes.
-    let stats = neighborhood(hc);
-    if uniforms.depth_scale.x < 1.5 {
-        resolve_pixel(hc, true, hc, stats.mean, stats.sigma);
-        return;
-    }
-    let jit = taau_jitter();
-    for (var i = 0; i < 4; i += 1) {
-        let offset = vec2<i32>(i & 1, i >> 1);
-        resolve_pixel(hc * 2i + offset, all(offset == jit), hc, stats.mean, stats.sigma);
-    }
 }
