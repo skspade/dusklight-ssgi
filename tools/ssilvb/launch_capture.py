@@ -37,6 +37,9 @@ def main():
     args = parser.parse_args()
     if args.out.exists():
         parser.error("output directory already exists")
+    # The user directory is temporary; keep the game log and console output beside the capture.
+    logs = args.out.with_name(args.out.name + "-logs")
+    logs.mkdir(parents=True)
     if not (args.game.is_file() and args.disc.is_file() and args.mods.is_dir()):
         parser.error("game, disc and installed mods are required")
     if args.save.suffix.lower() == ".dusksave":
@@ -61,6 +64,8 @@ def main():
             str(args.game.resolve()),
             "--user-dir",
             user,
+            "--log-dir",
+            str(logs.resolve()),
             "--mods",
             str(args.mods.resolve()),
             "--backend",
@@ -73,11 +78,16 @@ def main():
         prefix = "mod.dev_automata_ssilvb."
         for value in [
             "backend.wasPresetChosen=true",
-            "backend.skipPreLaunchUI=true",
+            # Not backend.skipPreLaunchUI: with more than one game mode registered (the bundled
+            # randomizer adds one) that setting forces the prelaunch UI open, which skips the
+            # memory card thread init, and --load-save then waits for the card forever.
+            # A command-line disc with --load-save already skips the prelaunch UI.
             "video.rememberWindowSize=true",
             "video.lastWindowWidth=2560",
             "video.lastWindowHeight=1440",
             "game.internalResolutionScale=0",
+            # A headless or unfocused window must not pause the scripted sequence.
+            "game.pauseOnFocusLost=false",
             prefix + "captureMode=true",
             prefix + "quality=" + ("0" if args.cheap else "2"),
         ]:
@@ -99,6 +109,8 @@ def main():
             SSILVB_CAPTURE_DIR=str(args.out.resolve()),
             VK_INSTANCE_LAYERS="VK_LAYER_KHRONOS_validation",
         )
+        # The loader skips a missing layer silently; its layer log records activation.
+        env.setdefault("VK_LOADER_DEBUG", "layer")
         if args.camera:
             env["SSILVB_CAMERA"] = str(args.camera.resolve())
         settings = {
@@ -111,7 +123,11 @@ def main():
             },
         }
         # The host provides no quit service. Stop only the new capture process group.
-        with subprocess.Popen(cmd, env=env, start_new_session=True) as child:
+        print("Launching:", " ".join(cmd), flush=True)
+        console = (logs / "console.txt").open("w")
+        with console, subprocess.Popen(
+            cmd, env=env, start_new_session=True, stdout=console, stderr=subprocess.STDOUT
+        ) as child:
             deadline = time.monotonic() + 900
             try:
                 while not (args.out / "complete").exists():
