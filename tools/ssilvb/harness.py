@@ -117,7 +117,6 @@ class Chain:
         self.upload(self.lut, hilbert())
         self.d = storage("depth mips", "r32float", levels=5)
         self.c = storage("radiance mips", "rgba16float", levels=5)
-        self.n = storage("emitter normal mips", "rgba16float", levels=5)
         self.raw = storage("raw GI", "rgba16float")
         self.edges = storage("edges", "r32uint")
         self.denoised = storage("denoised GI", "rgba16float")
@@ -219,9 +218,9 @@ class Chain:
                 (height + group_size - 1) // group_size,
             )
 
-        d, c, n = [
+        d, c = [
             [tex.create_view(base_mip_level=i, mip_level_count=1) for i in range(5)]
-            for tex in (self.d, self.c, self.n)
+            for tex in (self.d, self.c)
         ]
         wr, rd = frame % 2, 1 - frame % 2
         run(
@@ -239,8 +238,6 @@ class Chain:
                 8: d[0],
                 9: self.emissive,
                 10: self.partial,
-                18: self.normal,
-                19: n[0],
             },
         )
         run(
@@ -251,7 +248,6 @@ class Chain:
         )
         for i in range(1, 5):
             run("reduce_color", {3: c[i - 1], 4: c[i]}, W >> i, H >> i)
-            run("reduce_color", {3: n[i - 1], 4: n[i]}, W >> i, H >> i)
         run(
             "accumulate_probe",
             {
@@ -278,7 +274,6 @@ class Chain:
                         self.c,
                         self.sky[wr],
                         self.probe[wr],
-                        self.n,
                     ]
                 )
             ),
