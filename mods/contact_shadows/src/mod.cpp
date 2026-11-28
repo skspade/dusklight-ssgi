@@ -34,6 +34,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdint>
 #include <cstring>
 #include <initializer_list>
 #include <type_traits>
@@ -73,6 +74,9 @@ ConfigVarHandle g_cvarTerminator = 0;
 ConfigVarHandle g_cvarLightLog = 0;
 ConfigVarHandle g_cvarDaytimeOverride = 0;
 ConfigVarHandle g_cvarLightSurvey = 0;
+ConfigVarHandle g_cvarPointLights = 0;
+ConfigVarHandle g_cvarPointStrength = 0;
+ConfigVarHandle g_cvarMaxPointLights = 0;
 ConfigVarHandle g_cvarDebugView = 0;
 
 GfxComputeTypeHandle g_computeType = 0;
@@ -104,7 +108,10 @@ struct SssTarget {
     WGPUTexture texture = nullptr;
     WGPUTextureView view = nullptr;
 };
-SssTarget g_target;
+// Slot 0 is the sun or moon trace; slots 1 and 2 are the point lights (torches, fires, lantern).
+constexpr int kMaxPointLights = 2;
+constexpr int kTargetCount = 1 + kMaxPointLights;
+SssTarget g_targets[kTargetCount];
 struct RetiredTarget {
     SssTarget target;
     int framesLeft = 0;
@@ -157,8 +164,14 @@ struct CompositeUniforms {
     uint32_t marker_pad[3];
     float markers[16][4];      // pixel x, pixel y, core radius px, reach radius px
     float marker_info[16][4];  // colour rgb (peak-normalized), light NDC depth
+    // Point lights (torches, fires, the lantern).
+    float view_from_world[16];
+    float point_lights[kMaxPointLights][4];  // world position, reach (the game's mPow)
+    float point_params[kMaxPointLights][4];  // strength, traced (1/0), unused, unused
+    uint32_t sun_active;                     // 1 = the sun/moon trace ran this frame
+    uint32_t point_pad[3];
 };
-static_assert(sizeof(CompositeUniforms) == 656);
+static_assert(sizeof(CompositeUniforms) == 800);
 static_assert(sizeof(CompositeUniforms) % 16 == 0);
 
 struct ComputePayload {
@@ -177,6 +190,7 @@ struct DrawPayload {
     WGPUTextureView screenShadow;  // mod-owned visibility target
     WGPUTextureView sceneNormal;   // frame-pooled normal snapshot, or the depth view as a stand-in
     WGPUTextureView sceneColor;    // frame-pooled colour snapshot (Light Markers), else depth view
+    WGPUTextureView pointShadow[kMaxPointLights];  // point-light visibility, else depth view
     uint32_t uniform_offset;
     uint32_t uniform_size;
     uint32_t debug_view;
@@ -476,28 +490,29 @@ void tick_retired_targets() {
     }
 }
 
-bool ensure_target(uint32_t width, uint32_t height) {
-    if (g_target.width == width && g_target.height == height && g_target.view != nullptr) {
+bool ensure_target(int index, uint32_t width, uint32_t height) {
+    SssTarget& target = g_targets[index];
+    if (target.width == width && target.height == height && target.view != nullptr) {
         return true;
     }
-    if (g_target.texture != nullptr) {
-        g_retiredTargets.push_back(RetiredTarget{std::exchange(g_target, SssTarget{}), 4});
+    if (target.texture != nullptr) {
+        g_retiredTargets.push_back(RetiredTarget{std::exchange(target, SssTarget{}), 4});
     }
     WGPUTextureDescriptor texDesc = WGPU_TEXTURE_DESCRIPTOR_INIT;
     texDesc.label = {"contact shadows visibility", WGPU_STRLEN};
     texDesc.usage = WGPUTextureUsage_StorageBinding | WGPUTextureUsage_TextureBinding;
     texDesc.size = {width, height, 1};
     texDesc.format = WGPUTextureFormat_R32Float;
-    g_target.texture = wgpuDeviceCreateTexture(g_deviceInfo.device, &texDesc);
-    if (g_target.texture != nullptr) {
-        g_target.view = wgpuTextureCreateView(g_target.texture, nullptr);
+    target.texture = wgpuDeviceCreateTexture(g_deviceInfo.device, &texDesc);
+    if (target.texture != nullptr) {
+        target.view = wgpuTextureCreateView(target.texture, nullptr);
     }
-    if (g_target.view == nullptr) {
-        release_target(g_target);
+    if (target.view == nullptr) {
+        release_target(target);
         return false;
     }
-    g_target.width = width;
-    g_target.height = height;
+    target.width = width;
+    target.height = height;
     return true;
 }
 
@@ -572,12 +587,14 @@ void on_draw(
         data.debug_view != 0 ? g_compositeDebugPipeline : g_compositePipeline;
     WGPUBindGroupLayout layout = data.debug_view != 0 ? g_compositeDebugLayout : g_compositeLayout;
     if (data.sceneDepth == nullptr || data.screenShadow == nullptr || data.sceneNormal == nullptr ||
-        data.sceneColor == nullptr || pipeline == nullptr)
+        data.sceneColor == nullptr || data.pointShadow[0] == nullptr ||
+        data.pointShadow[1] == nullptr || pipeline == nullptr)
     {
         return;
     }
-    WGPUBindGroupEntry entries[5] = {WGPU_BIND_GROUP_ENTRY_INIT, WGPU_BIND_GROUP_ENTRY_INIT,
-        WGPU_BIND_GROUP_ENTRY_INIT, WGPU_BIND_GROUP_ENTRY_INIT, WGPU_BIND_GROUP_ENTRY_INIT};
+    WGPUBindGroupEntry entries[7] = {WGPU_BIND_GROUP_ENTRY_INIT, WGPU_BIND_GROUP_ENTRY_INIT,
+        WGPU_BIND_GROUP_ENTRY_INIT, WGPU_BIND_GROUP_ENTRY_INIT, WGPU_BIND_GROUP_ENTRY_INIT,
+        WGPU_BIND_GROUP_ENTRY_INIT, WGPU_BIND_GROUP_ENTRY_INIT};
     entries[0].binding = 0;
     entries[0].textureView = data.sceneDepth;
     entries[1].binding = 1;
@@ -590,9 +607,13 @@ void on_draw(
     entries[3].textureView = data.sceneNormal;
     entries[4].binding = 4;
     entries[4].textureView = data.sceneColor;
+    entries[5].binding = 5;
+    entries[5].textureView = data.pointShadow[0];
+    entries[6].binding = 6;
+    entries[6].textureView = data.pointShadow[1];
     WGPUBindGroupDescriptor bindGroupDesc = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
     bindGroupDesc.layout = layout;
-    bindGroupDesc.entryCount = 5;
+    bindGroupDesc.entryCount = 7;
     bindGroupDesc.entries = entries;
     WGPUBindGroup bindGroup = wgpuDeviceCreateBindGroup(ctx->device, &bindGroupDesc);
     if (bindGroup == nullptr) {
@@ -771,26 +792,125 @@ void push_light_markers(const CameraInfo& camera) {
         return;
     }
     g_pendingDebugDraw = DrawPayload{resolved.depth, resolved.depth, resolved.depth, resolved.color,
-        uniformRange.offset, uniformRange.size, 4u};
+        {resolved.depth, resolved.depth}, uniformRange.offset, uniformRange.size, 4u};
     g_debugDrawPending = true;
 }
 
 // Pushes the Bend dispatches for this frame. False = nothing was traced.
-bool push_trace(const GfxResolvedTargets& resolved, const CameraInfo& camera,
-    const float dirToLight[3], uint32_t debugView) {
-    if (!ensure_target(resolved.width, resolved.height)) {
+// ---- Point lights ------------------------------------------------------------------------------
+// Torches, fires and the lit lantern are in g_env_light.pointlight / efplight (see the survey
+// above). mPow is the light's reach in world units: the game's own light selection
+// (d_kankyo.cpp) only counts a point light within mPow of the receiver, and its debug slider for
+// the field is labelled 影響範囲, "range of influence". Lights with no reach (Link's own light
+// with no lantern lit) are skipped.
+
+struct PointPick {
+    const LIGHT_INFLUENCE* light;
+    float position[3];
+    float reach;
+};
+const LIGHT_INFLUENCE* g_previousPicks[kMaxPointLights] = {};
+uint32_t g_pickFingerprint = 0;
+
+// Picks up to maxCount lights whose reach comes near Link (or the camera, without a player): the
+// nearest relative to their reach first. Last frame's picks win ties, so the choice does not flip
+// between two similar lights every frame.
+int pick_point_lights(const CameraInfo& camera, int maxCount, PointPick out[kMaxPointLights]) {
+    SurveyLight lights[105];
+    const int count = collect_lights(lights, 105);
+    cXyz focus{camera.eye[0], camera.eye[1], camera.eye[2]};
+    const daPy_py_c* player = dComIfGp_getLinkPlayer();
+    if (player != nullptr && std::isfinite(player->current.pos.x) &&
+        std::isfinite(player->current.pos.y) && std::isfinite(player->current.pos.z))
+    {
+        focus = player->current.pos;
+    }
+    float bestScore[kMaxPointLights] = {};
+    int picked = 0;
+    for (int i = 0; i < count && maxCount > 0; ++i) {
+        const LIGHT_INFLUENCE& l = *lights[i].light;
+        if (!(l.mPow > 1.0f) || !std::isfinite(l.mPow)) {
+            continue;
+        }
+        const float dx = l.mPosition.x - focus.x;
+        const float dy = l.mPosition.y - focus.y;
+        const float dz = l.mPosition.z - focus.z;
+        const float distance = std::sqrt(dx * dx + dy * dy + dz * dz);
+        if (distance > l.mPow * 3.0f) {
+            continue;
+        }
+        float score = distance / l.mPow;
+        for (const LIGHT_INFLUENCE* previous : g_previousPicks) {
+            if (previous == lights[i].light) {
+                score *= 0.8f;
+            }
+        }
+        // The same light can be registered twice (the survey found duplicates); keep one.
+        bool duplicate = false;
+        for (int k = 0; k < picked; ++k) {
+            duplicate = duplicate || (out[k].position[0] == l.mPosition.x &&
+                                         out[k].position[1] == l.mPosition.y &&
+                                         out[k].position[2] == l.mPosition.z);
+        }
+        if (duplicate) {
+            continue;
+        }
+        // Insertion into the small sorted pick list.
+        int slot = picked < maxCount ? picked : -1;
+        for (int k = 0; k < picked; ++k) {
+            if (score < bestScore[k]) {
+                slot = k;
+                break;
+            }
+        }
+        if (slot < 0) {
+            continue;
+        }
+        for (int k = std::min(picked, maxCount - 1); k > slot; --k) {
+            out[k] = out[k - 1];
+            bestScore[k] = bestScore[k - 1];
+        }
+        out[slot] = PointPick{lights[i].light, {l.mPosition.x, l.mPosition.y, l.mPosition.z}, l.mPow};
+        bestScore[slot] = score;
+        picked = std::min(picked + 1, maxCount);
+    }
+    uint32_t fingerprint = 2166136261u;
+    for (int k = 0; k < kMaxPointLights; ++k) {
+        g_previousPicks[k] = k < picked ? out[k].light : nullptr;
+        fingerprint = (fingerprint ^ static_cast<uint32_t>(
+                           reinterpret_cast<uintptr_t>(g_previousPicks[k]))) * 16777619u;
+    }
+    if (fingerprint != g_pickFingerprint) {
+        g_pickFingerprint = fingerprint;
+        char msg[256];
+        int length = std::snprintf(msg, sizeof(msg), "point lights traced: %d", picked);
+        for (int k = 0; k < picked && length > 0 && length < static_cast<int>(sizeof(msg)); ++k) {
+            length += std::snprintf(msg + length, sizeof(msg) - static_cast<size_t>(length),
+                "; (%.0f, %.0f, %.0f) reach %.0f", static_cast<double>(out[k].position[0]),
+                static_cast<double>(out[k].position[1]), static_cast<double>(out[k].position[2]),
+                static_cast<double>(out[k].reach));
+        }
+        svc_log->info(mod_ctx, msg);
+    }
+    return picked;
+}
+
+// `light` is homogeneous: (direction toward the light, 0) for the sun or moon, (world position, 1)
+// for a point light. Bend takes both.
+bool push_trace(const GfxResolvedTargets& resolved, const CameraInfo& camera, const float light[4],
+    int targetIndex, uint32_t debugView) {
+    if (!ensure_target(targetIndex, resolved.width, resolved.height)) {
         return false;
     }
     g_lastWidth = resolved.width;
     g_lastHeight = resolved.height;
-    // Homogeneous light coordinate: proj_from_world x (direction toward the light, 0). A
-    // directional light is a point at infinity (column-major, column vectors, so w = 0 drops the
-    // fourth column).
+    // Homogeneous light coordinate: proj_from_world x light (column-major, column vectors).
     float lightProjection[4];
     for (int r = 0; r < 4; ++r) {
-        lightProjection[r] = camera.proj_from_world[0 * 4 + r] * dirToLight[0] +
-                             camera.proj_from_world[1 * 4 + r] * dirToLight[1] +
-                             camera.proj_from_world[2 * 4 + r] * dirToLight[2];
+        lightProjection[r] = camera.proj_from_world[0 * 4 + r] * light[0] +
+                             camera.proj_from_world[1 * 4 + r] * light[1] +
+                             camera.proj_from_world[2 * 4 + r] * light[2] +
+                             camera.proj_from_world[3 * 4 + r] * light[3];
     }
     int viewport[2] = {static_cast<int>(resolved.width), static_cast<int>(resolved.height)};
     int minBounds[2] = {0, 0};
@@ -804,8 +924,10 @@ bool push_trace(const GfxResolvedTargets& resolved, const CameraInfo& camera,
     SssUniforms uniforms{};
     std::memcpy(uniforms.light_coordinate, dispatchList.LightCoordinate_Shader,
         sizeof(uniforms.light_coordinate));
-    std::memcpy(g_lastLightCoordinate, dispatchList.LightCoordinate_Shader,
-        sizeof(g_lastLightCoordinate));
+    if (targetIndex == 0) {
+        std::memcpy(g_lastLightCoordinate, dispatchList.LightCoordinate_Shader,
+            sizeof(g_lastLightCoordinate));
+    }
     // Thickness and edge threshold are hundredths of a percent of the remaining depth range
     // (Bend's recommended 0.5% / 2% = 50 / 200).
     uniforms.surface_thickness =
@@ -841,7 +963,7 @@ bool push_trace(const GfxResolvedTargets& resolved, const CameraInfo& camera,
 
     ComputePayload payload{};
     payload.sceneDepth = resolved.depth;
-    payload.shadowOut = g_target.view;
+    payload.shadowOut = g_targets[targetIndex].view;
     for (int i = 0; i < dispatchList.DispatchCount; ++i) {
         const Bend::DispatchData& dispatch = dispatchList.Dispatch[i];
         uniforms.wave_offset[0] = dispatch.WaveOffset_Shader[0];
@@ -890,13 +1012,21 @@ void on_scene_after_opaque(ModContext*, const GfxStageContext* stageCtx, void*) 
         push_light_markers(camera);
         return;
     }
-    if (inside && get_bool_option(g_cvarIndoorDisable, true)) {
-        return;
-    }
-    float dirToLight[3];
+    // The sun or moon: off indoors (Disable Indoors) and below the horizon.
+    float dirToLight[3] = {0.0f, 1.0f, 0.0f};
     float fade = 0.0f;
     bool moon = false;
-    if (!compute_light(dirToLight, fade, moon)) {
+    const bool sunWanted = !(inside && get_bool_option(g_cvarIndoorDisable, true)) &&
+                           compute_light(dirToLight, fade, moon);
+    // Torches, fires and the lantern, indoors and out.
+    PointPick picks[kMaxPointLights] = {};
+    const int pickCount = get_bool_option(g_cvarPointLights, true)
+        ? pick_point_lights(camera,
+              static_cast<int>(std::clamp<int64_t>(
+                  get_int_option(g_cvarMaxPointLights, kMaxPointLights), 0, kMaxPointLights)),
+              picks)
+        : 0;
+    if (!sunWanted && pickCount == 0) {
         return;
     }
 
@@ -917,7 +1047,17 @@ void on_scene_after_opaque(ModContext*, const GfxStageContext* stageCtx, void*) 
     const WGPUTextureView sceneNormal = facingOnly ? gfx_compat::resolved_normal(resolved) : nullptr;
     const uint32_t debugView =
         static_cast<uint32_t>(std::clamp<int64_t>(requestedDebug, 0, 3));
-    if (!push_trace(resolved, camera, dirToLight, debugView)) {
+    const float sunLight[4] = {dirToLight[0], dirToLight[1], dirToLight[2], 0.0f};
+    const bool sunTraced = sunWanted && push_trace(resolved, camera, sunLight, 0, debugView);
+    bool pointTraced[kMaxPointLights] = {};
+    bool anyPoint = false;
+    for (int i = 0; i < pickCount; ++i) {
+        const float pointLight[4] = {
+            picks[i].position[0], picks[i].position[1], picks[i].position[2], 1.0f};
+        pointTraced[i] = push_trace(resolved, camera, pointLight, 1 + i, debugView);
+        anyPoint = anyPoint || pointTraced[i];
+    }
+    if (!sunTraced && !anyPoint) {
         return;
     }
 
@@ -928,10 +1068,24 @@ void on_scene_after_opaque(ModContext*, const GfxStageContext* stageCtx, void*) 
         ? static_cast<float>(std::clamp<int64_t>(get_int_option(g_cvarMoonStrength, 50), 0, 100)) /
               100.0f
         : 1.0f;
-    uniforms.strength =
-        fade * moonScale *
-        static_cast<float>(std::clamp<int64_t>(get_int_option(g_cvarStrength, 50), 0, 100)) /
+    uniforms.strength = !sunTraced ? 0.0f
+        : fade * moonScale *
+              static_cast<float>(std::clamp<int64_t>(get_int_option(g_cvarStrength, 50), 0, 100)) /
+              100.0f;
+    uniforms.sun_active = sunTraced ? 1u : 0u;
+    std::memcpy(
+        uniforms.view_from_world, camera.view_from_world, sizeof(uniforms.view_from_world));
+    const float pointStrength =
+        static_cast<float>(std::clamp<int64_t>(get_int_option(g_cvarPointStrength, 50), 0, 100)) /
         100.0f;
+    for (int i = 0; i < kMaxPointLights; ++i) {
+        if (i < pickCount && pointTraced[i]) {
+            std::memcpy(uniforms.point_lights[i], picks[i].position, sizeof(picks[i].position));
+            uniforms.point_lights[i][3] = picks[i].reach;
+            uniforms.point_params[i][0] = pointStrength;
+            uniforms.point_params[i][1] = 1.0f;
+        }
+    }
     uniforms.tint[0] = uniforms.tint[1] = uniforms.tint[2] = 1.0f;
     const float tintStrength =
         static_cast<float>(std::clamp<int64_t>(get_int_option(g_cvarTint, 0), 0, 100)) / 100.0f;
@@ -962,12 +1116,12 @@ void on_scene_after_opaque(ModContext*, const GfxStageContext* stageCtx, void*) 
     // Diagnostic: where the light is, so a wrong direction can be told from a tuning problem.
     // Logged when the sun/moon switches and, with Light Log on, every 600 frames.
     ++g_frameCount;
-    const int lightKind = moon ? 1 : 0;
+    const int lightKind = !sunTraced ? -2 : (moon ? 1 : 0);
     // Also logged at frames 300, 600, 900 and 1200 of a session: the first frame's camera is often
     // still the loading one.
     const bool earlyLog = g_frameCount <= 1200 && g_frameCount % 300 == 0;
-    if (lightKind != g_lastLightKind || earlyLog ||
-        (get_bool_option(g_cvarLightLog, false) && g_frameCount % 600 == 0))
+    if (sunTraced && (lightKind != g_lastLightKind || earlyLog ||
+                         (get_bool_option(g_cvarLightLog, false) && g_frameCount % 600 == 0)))
     {
         g_lastLightKind = lightKind;
         char msg[256];
@@ -988,9 +1142,14 @@ void on_scene_after_opaque(ModContext*, const GfxStageContext* stageCtx, void*) 
     if (svc_gfx->push_uniform(mod_ctx, &uniforms, sizeof(uniforms), &uniformRange) != MOD_OK) {
         return;
     }
-    const DrawPayload drawPayload{resolved.depth, g_target.view,
-        sceneNormal != nullptr ? sceneNormal : resolved.depth, resolved.depth, uniformRange.offset,
-        uniformRange.size, debugView};
+    if (!sunTraced) {
+        g_lastLightKind = lightKind;
+    }
+    const DrawPayload drawPayload{resolved.depth, sunTraced ? g_targets[0].view : resolved.depth,
+        sceneNormal != nullptr ? sceneNormal : resolved.depth, resolved.depth,
+        {pointTraced[0] ? g_targets[1].view : resolved.depth,
+            pointTraced[1] ? g_targets[2].view : resolved.depth},
+        uniformRange.offset, uniformRange.size, debugView};
     if (debugView != 0) {
         g_pendingDebugDraw = drawPayload;
         g_debugDrawPending = true;
@@ -1064,12 +1223,22 @@ ModResult build_controls_tab(
         "Tints shadows toward the sky colour so they read as skylit instead of grey.", 0, 100, 5,
         "%");
     add_toggle(left, "Disable Indoors", g_cvarIndoorDisable,
-        "Turns the effect off on indoor stages, where there is no sun to cast from.");
+        "Turns the sun and moon shadows off on indoor stages, where there is no sun to cast from. "
+        "Torch and fire shadows still run.");
     add_toggle(left, "Sunlit Surfaces Only", g_cvarFacingOnly,
         "Shadows only surfaces that face the sun. Surfaces facing away are already shaded by the "
         "game's lighting; without this they darken across their whole face.");
     add_number(left, "Terminator Softness", g_cvarTerminator,
         "How gradually shadowing fades in as a surface turns toward the sun.", 0, 100, 5, "%");
+
+    svc_ui->pane_add_section(mod_ctx, left, "Torches and Fires");
+    add_toggle(left, "Point Light Shadows", g_cvarPointLights,
+        "Traces shadows from the nearest torches, fires and the lit lantern, indoors and out.");
+    add_number(left, "Point Strength", g_cvarPointStrength,
+        "How much a fully shadowed pixel is darkened near a torch or fire.", 0, 100, 5, "%");
+    add_number(left, "Max Lights", g_cvarMaxPointLights,
+        "How many point lights are traced at once. Each one is another full-screen trace.", 0, 2,
+        1, nullptr);
 
     svc_ui->pane_add_section(mod_ctx, left, "Length");
     add_number(left, "Near Length", g_cvarLength,
@@ -1214,6 +1383,7 @@ MOD_EXPORT ModResult mod_initialize(ModError* error) {
         {"facingOnly", true, &g_cvarFacingOnly},
         {"lightLog", false, &g_cvarLightLog},
         {"lightSurvey", false, &g_cvarLightSurvey},
+        {"pointLights", true, &g_cvarPointLights},
     };
     for (const auto& opt : boolOptions) {
         result = register_bool_option(opt.name, opt.defaultValue, *opt.handle, error);
@@ -1241,6 +1411,8 @@ MOD_EXPORT ModResult mod_initialize(ModError* error) {
         {"skyTint", 0, &g_cvarTint},
         {"terminatorSoftness", 20, &g_cvarTerminator},
         {"daytimeOverride", -1, &g_cvarDaytimeOverride},
+        {"pointStrength", 50, &g_cvarPointStrength},
+        {"maxPointLights", 2, &g_cvarMaxPointLights},
         {"debugMode", 0, &g_cvarDebugView},
     };
     for (const auto& opt : intOptions) {
@@ -1297,7 +1469,9 @@ MOD_EXPORT ModResult mod_update(ModError*) { return MOD_OK; }
 MOD_EXPORT ModResult mod_shutdown(ModError*) {
     svc_resource->free(mod_ctx, &g_sssSource);
     svc_resource->free(mod_ctx, &g_compositeSource);
-    release_target(g_target);
+    for (auto& target : g_targets) {
+        release_target(target);
+    }
     for (auto& retired : g_retiredTargets) {
         release_target(retired.target);
     }
@@ -1317,7 +1491,11 @@ MOD_EXPORT ModResult mod_shutdown(ModError*) {
     g_cvarDistanceFade = g_cvarFadeStart = g_cvarFadeEnd = g_cvarTint = 0;
     g_cvarIndoorDisable = g_cvarDebugView = 0;
     g_cvarFacingOnly = g_cvarTerminator = g_cvarLightLog = g_cvarDaytimeOverride = 0;
-    g_cvarLightSurvey = 0;
+    g_cvarLightSurvey = g_cvarPointLights = g_cvarPointStrength = g_cvarMaxPointLights = 0;
+    for (auto& previous : g_previousPicks) {
+        previous = nullptr;
+    }
+    g_pickFingerprint = 0;
     g_surveyFingerprint = 0;
     g_surveyFrames = 0;
     g_computeType = 0;

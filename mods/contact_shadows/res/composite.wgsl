@@ -5,7 +5,7 @@
 // world. The visibility texture (1 = lit) comes from res/bend_sss.wgsl and matches the depth
 // snapshot's dimensions. Reversed-Z: sky / cleared pixels have depth 0 and are never shadowed.
 
-// Mirror of CompositeUniforms in src/mod.cpp (keep byte layouts identical; 656 bytes).
+// Mirror of CompositeUniforms in src/mod.cpp (keep byte layouts identical; 800 bytes).
 struct Uniforms {
     world_from_proj: mat4x4f,  // scene depth unproject (CameraService)
     camera_eye: vec3f,
@@ -25,6 +25,13 @@ struct Uniforms {
     marker_pad2: u32,
     markers: array<vec4f, 16>,      // pixel x, pixel y, core radius px, reach radius px
     marker_info: array<vec4f, 16>,  // colour rgb, light NDC depth (reversed-Z)
+    view_from_world: mat4x4f,       // for point-light directions in the normals' (view) space
+    point_lights: array<vec4f, 2>,  // world position, reach in world units (the game's mPow)
+    point_params: array<vec4f, 2>,  // strength, traced (1/0), unused, unused
+    sun_active: u32,                // 1 = the sun/moon trace ran (screen_shadow is real)
+    point_pad0: u32,
+    point_pad1: u32,
+    point_pad2: u32,
 }
 
 @group(0) @binding(0) var scene_depth: texture_2d<f32>;
@@ -35,6 +42,10 @@ struct Uniforms {
 @group(0) @binding(3) var scene_normal: texture_2d<f32>;
 // Colour snapshot for the Light Markers view; the depth view stands in otherwise (never read then).
 @group(0) @binding(4) var scene_color: texture_2d<f32>;
+// Point-light visibility (1 = lit) for the two traced torches/fires; the depth view stands in for
+// a light that was not traced (point_params.y = 0; never read then).
+@group(0) @binding(5) var point_shadow0: texture_2d<f32>;
+@group(0) @binding(6) var point_shadow1: texture_2d<f32>;
 
 // Light Markers: the game's point lights over a dimmed scene. A filled disc is a light in front of
 // the geometry at its pixel, a ring one hidden behind it; the thin circle is its reach (power).
@@ -82,46 +93,97 @@ fn texel_at(uv: vec2f, size: vec2i) -> vec2i {
     return clamp(vec2i(uv * vec2f(size)), vec2i(0), size - 1i);
 }
 
+fn load_visibility(index: u32, uv: vec2f) -> f32 {
+    if index == 0u {
+        return textureLoad(point_shadow0, texel_at(uv, vec2i(textureDimensions(point_shadow0))), 0).r;
+    }
+    return textureLoad(point_shadow1, texel_at(uv, vec2i(textureDimensions(point_shadow1))), 0).r;
+}
+
 @fragment
 fn fs_main(in: VertexOutput) -> @location(0) vec4f {
     if uniforms.debug_mode == 4u {
         return light_markers(in.uv);
     }
-    let visibility = textureLoad(
-        screen_shadow, texel_at(in.uv, vec2i(textureDimensions(screen_shadow))), 0).r;
+    let sun_visibility = select(1.0, textureLoad(
+        screen_shadow, texel_at(in.uv, vec2i(textureDimensions(screen_shadow))), 0).r,
+        uniforms.sun_active != 0u);
+    // Edge Mask / Raw Trace: every trace that ran this frame, combined.
     if uniforms.debug_mode == 2u || uniforms.debug_mode == 3u {
-        return vec4f(visibility, visibility, visibility, 1.0);
+        var v = sun_visibility;
+        for (var i = 0u; i < 2u; i++) {
+            if uniforms.point_params[i].y != 0.0 {
+                v = min(v, load_visibility(i, in.uv));
+            }
+        }
+        return vec4f(v, v, v, 1.0);
     }
     let depth = textureLoad(
         scene_depth, texel_at(in.uv, vec2i(textureDimensions(scene_depth))), 0).r;
     if depth <= 0.0 {
         return vec4f(1.0);
     }
-    // Only surfaces facing the light receive the cast shadow. A surface facing away is already in
+    // Only surfaces facing a light receive its cast shadow. A surface facing away is already in
     // its own (attached) shadow, which the game's baked lighting accounts for; the trace would
     // darken all of it, and backlit views would lose every camera-facing wall.
-    var facing = 1.0;
+    var n = vec3f(0.0);
+    var has_n = false;
     if uniforms.has_normals != 0u {
         let encoded = textureLoad(
             scene_normal, texel_at(in.uv, vec2i(textureDimensions(scene_normal))), 0);
         if encoded.w >= 0.5 {
-            let n = normalize(encoded.xyz * 2.0 - 1.0);
-            facing = smoothstep(0.0, uniforms.facing_band, dot(n, uniforms.light_view));
+            n = normalize(encoded.xyz * 2.0 - 1.0);
+            has_n = true;
         }
     }
     let ndc = vec4f(in.uv.x * 2.0 - 1.0, 1.0 - 2.0 * in.uv.y, depth, 1.0);
     let world4 = uniforms.world_from_proj * ndc;
-    let distance = length(world4.xyz / world4.w - uniforms.camera_eye);
+    let world = world4.xyz / world4.w;
+    let distance = length(world - uniforms.camera_eye);
     let fade = 1.0 - smoothstep(
         uniforms.fade_start, max(uniforms.fade_end, uniforms.fade_start + 1.0), distance);
-    let occlusion = saturate(1.0 - visibility) * fade * facing;
+
+    var sun_facing = 1.0;
+    if has_n {
+        sun_facing = smoothstep(0.0, uniforms.facing_band, dot(n, uniforms.light_view));
+    }
+    // Sun or moon: Strength (with horizon fade and moon scale) is 0 when it was not traced.
+    let sun_term = uniforms.strength * saturate(1.0 - sun_visibility) * sun_facing;
+
+    // Point lights: shadowed only within the light's reach, fading out over its outer half, and
+    // only on surfaces turned toward that light.
+    var point_term = 0.0;
+    for (var i = 0u; i < 2u; i++) {
+        let params = uniforms.point_params[i];
+        if params.y == 0.0 {
+            continue;
+        }
+        let light = uniforms.point_lights[i];
+        let to_light = light.xyz - world;
+        let light_distance = length(to_light);
+        let reach = max(light.w, 1.0);
+        let falloff = 1.0 - smoothstep(0.5 * reach, reach, light_distance);
+        if falloff <= 0.0 {
+            continue;
+        }
+        var facing = 1.0;
+        if has_n {
+            let l_view = (uniforms.view_from_world *
+                vec4f(to_light / max(light_distance, 1.0e-3), 0.0)).xyz;
+            facing = smoothstep(0.0, uniforms.facing_band, dot(n, l_view));
+        }
+        let occluded = saturate(1.0 - load_visibility(i, in.uv));
+        point_term = max(point_term, params.x * occluded * falloff * facing);
+    }
+
+    let darkening = max(sun_term, point_term) * fade;
     if uniforms.debug_mode == 1u {
-        let applied = 1.0 - uniforms.strength * occlusion;
+        let applied = 1.0 - darkening;
         return vec4f(applied, applied, applied, 1.0);
     }
-    let value = 1.0 - uniforms.strength * occlusion;
-    // Bend the multiply toward the sky colour in proportion to the shadow, so it reads as skylit
-    // rather than grey. The tint is peak-normalized, so this never brightens.
-    let tinted = mix(vec3f(1.0), uniforms.tint, occlusion * uniforms.tint_strength);
-    return vec4f(vec3f(value) * tinted, 1.0);
+    // Bend the sun's shadow toward the sky colour, so it reads as skylit rather than grey. The
+    // tint is peak-normalized, so this never brightens. Point-light shadows stay neutral.
+    let tint_amount = saturate(sun_term * fade / max(uniforms.strength, 1.0e-3));
+    let tinted = mix(vec3f(1.0), uniforms.tint, tint_amount * uniforms.tint_strength);
+    return vec4f(vec3f(1.0 - darkening) * tinted, 1.0);
 }

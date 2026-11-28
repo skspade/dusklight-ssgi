@@ -1,6 +1,6 @@
 # Contact Shadows
 
-Mod id `dev.automata.contact_shadows`, version 0.3.0. **Experimental.** Built so far only on the
+Mod id `dev.automata.contact_shadows`, version 0.5.0. **Experimental.** Built so far only on the
 `contact-shadows` branch and tested only on the SteamOS capture setup (v2.0.3, Vulkan, RX 9070 XT).
 
 ## What it does
@@ -74,6 +74,9 @@ composite.
 | `distanceFade`, `fadeStart`, `fadeEnd` | on, 8000, 25000 | world units from the camera |
 | `debugMode` | 0 | 1 = Shadow Mask, 2 = Edge Mask, 3 = Raw Trace, 4 = Light Markers |
 | `lightSurvey` | off | log the game's point lights on every room or light-set change |
+| `pointLights` | on | trace the nearest torches, fires and lit lantern |
+| `pointStrength` | 50 % | darkening of a fully shadowed pixel near a point light |
+| `maxPointLights` | 2 | 0–2 point traces per frame |
 
 ## Tuning notes (2026-11-28, 2560×1440)
 
@@ -131,3 +134,29 @@ light for its own actor shadow (`dKy_setLight_nowroom` area, `d_kankyo.cpp`).
 - **Positions are right.** Light Markers put each light on its fixture: braziers beside the Forest
   Temple doorway, the stove in Link's house. Every fixture light sits inside its brazier's geometry
   (the ring marker).
+
+## Point-light shadows (0.5.0)
+
+Each frame, up to **Max Lights** (default 2) point lights are traced as well as the sun or moon.
+Bend takes a point light as `(world position, 1)`. The same shader and dispatch builder serve
+both, and each light has its own R32Float visibility target (slots 1 and 2).
+
+- **Choice of light.** Candidates are `pointlight[]` and `efplight[]` entries with `mPow > 1`.
+  Link's idle light has power 0, so it drops out until the lantern is lit. A candidate must lie
+  within 3 × `mPow` of Link, or of the camera when there is no player. They are ranked by
+  `distance / mPow`, and last frame's picks get a 0.8 score bonus, so the choice does not flip
+  between two similar torches. Duplicates (same position) count once. The log records each
+  change of pick set.
+- **Reach.** `mPow` is the light's range of influence in world units. The game's own light
+  selection in `d_kankyo.cpp` only counts a point light within `mPow` of the receiver. Its debug
+  slider for the field reads 影響範囲, "range of influence".
+- **Composite.** Each point light's shadow is
+  `pointStrength × (1 − visibility) × falloff × facing`:
+  - falloff is `1 − smoothstep(0.5·reach, reach, distance to light)`;
+  - facing is the light-facing check against the direction to the light (view space, through
+    `view_from_world`).
+
+  The result is combined with the sun's term by `max`, then the camera-distance fade applies.
+  Sky Tint applies only to the sun's part.
+- **Indoors.** **Disable Indoors** now turns off only the sun and moon trace; point lights still
+  run. With no sun and no light in range, nothing is drawn.
