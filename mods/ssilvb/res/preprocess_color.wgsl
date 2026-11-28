@@ -107,6 +107,10 @@ struct Uniforms {
 @group(0) @binding(15) var probe_prev: texture_2d<f32>;
 @group(0) @binding(16) var probe_sky: texture_2d<f32>;
 @group(0) @binding(17) var probe_out: texture_storage_2d<rgba32float, write>;
+// Emitter normal chain, MIP 0 (prefilter_color only). The march reads each sample's emitter
+// normal at the same MIP level as its depth and radiance; reduce_color builds MIPs 1-4.
+@group(0) @binding(18) var scene_normal: texture_2d<f32>;
+@group(0) @binding(19) var normal_mip0: texture_storage_2d<rgba16float, write>;
 
 fn decode(encoded: vec3f) -> vec3f {
     return pow(max(encoded, vec3f(0.0)), vec3f(2.2));
@@ -147,12 +151,21 @@ fn prefilter_color(@builtin(global_invocation_id) global_id: vec3<u32>,
 
     var radiance = vec3f(0.0);
     var sky_contrib = vec4f(0.0);
+    var normal = vec3f(0.0);
     if in_bounds {
         let input_size = vec2<i32>(textureDimensions(scene_color));
         let coordinates = clamp(vec2<i32>(vec2<f32>(p) * uniforms.depth_scale) + taau_jitter(),
             vec2<i32>(0i), input_size - 1i);
         radiance = decode(textureLoad(scene_color, coordinates, 0i).rgb);
         let depth = textureLoad(depth_mip0, p, 0i).r;
+        // View-space authored normal at the same jittered full-res pixel as the color. A missing
+        // normal (alpha < 0.5) stays zero, so the march gives it no bounce, as it did when it read
+        // the full-res target directly.
+        let n_dims = vec2<i32>(textureDimensions(scene_normal));
+        let packed = textureLoad(scene_normal, clamp(coordinates, vec2<i32>(0i), n_dims - 1i), 0i);
+        if packed.a >= 0.5 {
+            normal = normalize(packed.xyz * 2.0 - 1.0);
+        }
 
         // Sky pixels (reversed-Z clear = 0): the game's skybox with the time-of-day palette
         // already applied. Contribute to the sky-radiance estimate, BEFORE the emissive add.
@@ -207,10 +220,12 @@ fn prefilter_color(@builtin(global_invocation_id) global_id: vec3<u32>,
 
     if in_bounds {
         textureStore(color_mip0, p, vec4f(radiance, 1.0));
+        textureStore(normal_mip0, p, vec4f(normal, 1.0));
     }
 }
 
-// One MIP reduction step (box average of the parent level); dispatched once per level 1..4.
+// One MIP reduction step (box average of the parent level); dispatched once per level 1..4, for
+// the radiance chain and for the emitter normal chain.
 @compute
 @workgroup_size(8, 8, 1)
 fn reduce_color(@builtin(global_invocation_id) global_id: vec3<u32>) {

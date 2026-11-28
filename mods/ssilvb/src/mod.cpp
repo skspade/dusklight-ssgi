@@ -166,6 +166,8 @@ struct TargetViews {
     WGPUTextureView preprocessedDepthAll = nullptr;
     WGPUTextureView colorMips[5] = {};
     WGPUTextureView colorChainAll = nullptr;
+    WGPUTextureView normalMips[5] = {};  // emitter normals for distant march samples
+    WGPUTextureView normalChainAll = nullptr;
     WGPUTextureView giNoisy = nullptr;
     WGPUTextureView depthDifferences = nullptr;
     WGPUTextureView giFinal = nullptr;
@@ -188,6 +190,7 @@ struct Targets {
     uint32_t fullHeight = 0;
     WGPUTexture preprocessedDepth = nullptr;
     WGPUTexture colorChain = nullptr;
+    WGPUTexture normalChain = nullptr;
     WGPUTexture giNoisy = nullptr;
     WGPUTexture depthDifferences = nullptr;
     WGPUTexture giFinal = nullptr;
@@ -607,6 +610,10 @@ void release_targets(Targets& targets) {
             releaseView(view);
         }
         releaseView(targets.views->colorChainAll);
+        for (auto*& view : targets.views->normalMips) {
+            releaseView(view);
+        }
+        releaseView(targets.views->normalChainAll);
         releaseView(targets.views->giNoisy);
         releaseView(targets.views->depthDifferences);
         releaseView(targets.views->giFinal);
@@ -626,6 +633,7 @@ void release_targets(Targets& targets) {
     }
     releaseTexture(targets.preprocessedDepth);
     releaseTexture(targets.colorChain);
+    releaseTexture(targets.normalChain);
     releaseTexture(targets.giNoisy);
     releaseTexture(targets.depthDifferences);
     releaseTexture(targets.giFinal);
@@ -684,6 +692,8 @@ bool ensure_targets(uint32_t width, uint32_t height, uint32_t fullWidth, uint32_
                   width, height, g_targets.preprocessedDepth) &&
               createStorageTexture("SSILVB color chain", WGPUTextureFormat_RGBA16Float, 5, width,
                   height, g_targets.colorChain) &&
+              createStorageTexture("SSILVB normal chain", WGPUTextureFormat_RGBA16Float, 5, width,
+                  height, g_targets.normalChain) &&
               createStorageTexture("SSILVB noisy", WGPUTextureFormat_RGBA16Float, 1, width,
                   height, g_targets.giNoisy) &&
               createStorageTexture("SSILVB depth differences", WGPUTextureFormat_R32Uint, 1,
@@ -724,14 +734,18 @@ bool ensure_targets(uint32_t width, uint32_t height, uint32_t fullWidth, uint32_
                 wgpuTextureCreateView(g_targets.preprocessedDepth, &viewDesc);
             g_targets.views->colorMips[mip] =
                 wgpuTextureCreateView(g_targets.colorChain, &viewDesc);
+            g_targets.views->normalMips[mip] =
+                wgpuTextureCreateView(g_targets.normalChain, &viewDesc);
             ok = g_targets.views->preprocessedDepthMips[mip] != nullptr &&
-                 g_targets.views->colorMips[mip] != nullptr;
+                 g_targets.views->colorMips[mip] != nullptr &&
+                 g_targets.views->normalMips[mip] != nullptr;
         }
     }
     if (ok) {
         TargetViews& v = *g_targets.views;
         v.preprocessedDepthAll = wgpuTextureCreateView(g_targets.preprocessedDepth, nullptr);
         v.colorChainAll = wgpuTextureCreateView(g_targets.colorChain, nullptr);
+        v.normalChainAll = wgpuTextureCreateView(g_targets.normalChain, nullptr);
         v.giNoisy = wgpuTextureCreateView(g_targets.giNoisy, nullptr);
         v.depthDifferences = wgpuTextureCreateView(g_targets.depthDifferences, nullptr);
         v.giScratch = wgpuTextureCreateView(g_targets.giScratch, nullptr);
@@ -747,6 +761,7 @@ bool ensure_targets(uint32_t width, uint32_t height, uint32_t fullWidth, uint32_
         v.probe[0] = wgpuTextureCreateView(g_targets.probe[0], nullptr);
         v.probe[1] = wgpuTextureCreateView(g_targets.probe[1], nullptr);
         ok = v.preprocessedDepthAll != nullptr && v.colorChainAll != nullptr &&
+             v.normalChainAll != nullptr &&
              v.giNoisy != nullptr && v.depthDifferences != nullptr && v.giFinal != nullptr && v.giScratch != nullptr &&
              v.historyColor[0] != nullptr && v.historyColor[1] != nullptr &&
              v.historyDepth[0] != nullptr && v.historyDepth[1] != nullptr &&
@@ -830,6 +845,7 @@ void on_compute(
     // only the bounce march reads).
     WGPUBindGroup colorMip0Group = nullptr;
     WGPUBindGroup colorReduceGroups[4] = {};
+    WGPUBindGroup normalReduceGroups[4] = {};
     WGPUBindGroup skyReduceGroup = nullptr;
     bool colorOk = true;
     if ((data.run_gi & 1u) != 0u) {
@@ -842,17 +858,23 @@ void on_compute(
                                                  uniformEntry(2),
                                                  textureEntry(8, views.preprocessedDepthMips[0]),
                                                  textureEntry(9, views.emissive),
-                                                 textureEntry(10, views.skyPartial)});
+                                                 textureEntry(10, views.skyPartial),
+                                                 textureEntry(18, data.sceneNormal),
+                                                 textureEntry(19, views.normalMips[0])});
         skyReduceGroup = makeBindGroup(g_skyReduceLayout,
             {uniformEntry(2), textureEntry(11, views.skyPartial),
                 textureEntry(12, views.sky[skyRead]), textureEntry(13, views.sky[skyWrite])});
         colorOk = colorMip0Group != nullptr && skyReduceGroup != nullptr &&
-                  data.sceneColor != nullptr;
+                  data.sceneColor != nullptr && data.sceneNormal != nullptr;
         for (uint32_t mip = 1; mip < 5 && colorOk && (data.run_gi & 2u) != 0u; ++mip) {
             colorReduceGroups[mip - 1] =
                 makeBindGroup(g_colorReduceLayout, {textureEntry(3, views.colorMips[mip - 1]),
                                                        textureEntry(4, views.colorMips[mip])});
-            colorOk = colorReduceGroups[mip - 1] != nullptr;
+            normalReduceGroups[mip - 1] =
+                makeBindGroup(g_colorReduceLayout, {textureEntry(3, views.normalMips[mip - 1]),
+                                                       textureEntry(4, views.normalMips[mip])});
+            colorOk = colorReduceGroups[mip - 1] != nullptr &&
+                      normalReduceGroups[mip - 1] != nullptr;
         }
     }
     // Environment probe: reads the finished color chain (MIP 4) and this frame's sky estimate,
@@ -872,7 +894,8 @@ void on_compute(
                             textureEntry(3, views.depthDifferences), uniformEntry(4),
                             textureEntry(5, data.sceneNormal), textureEntry(6, views.colorChainAll),
                             textureEntry(7, views.sky[skyWrite]),
-                            textureEntry(8, views.probe[skyWrite])});
+                            textureEntry(8, views.probe[skyWrite]),
+                            textureEntry(9, views.normalChainAll)});
     // Denoise ping-pongs giNoisy <-> giFinal; the last-written buffer feeds temporal/composite
     // (the game thread computes the same parity for the composite payload).
     const uint32_t denoisePasses = std::min(data.denoise_passes, 3u);
@@ -908,6 +931,9 @@ void on_compute(
         release(colorMip0Group);
         release(skyReduceGroup);
         for (auto* group : colorReduceGroups) {
+            release(group);
+        }
+        for (auto* group : normalReduceGroups) {
             release(group);
         }
         release(probeGroup);
@@ -963,6 +989,10 @@ void on_compute(
                     pass, 0, colorReduceGroups[mip - 1], 0, nullptr);
                 wgpuComputePassEncoderDispatchWorkgroups(
                     pass, div_ceil(mipWidth, 8), div_ceil(mipHeight, 8), 1);
+                wgpuComputePassEncoderSetBindGroup(
+                    pass, 0, normalReduceGroups[mip - 1], 0, nullptr);
+                wgpuComputePassEncoderDispatchWorkgroups(
+                    pass, div_ceil(mipWidth, 8), div_ceil(mipHeight, 8), 1);
             }
         }
         if (probeGroup != nullptr) {
@@ -1004,6 +1034,9 @@ void on_compute(
     release(colorMip0Group);
     release(skyReduceGroup);
     for (auto* group : colorReduceGroups) {
+        release(group);
+    }
+    for (auto* group : normalReduceGroups) {
         release(group);
     }
     release(probeGroup);

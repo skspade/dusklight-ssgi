@@ -89,6 +89,9 @@ struct Uniforms {
 // ambient cube (+X,+Y,+Z,-X,-Y,-Z) as rgb = linear radiance, a = coverage confidence; texel 6 is
 // the frame-wide mean used where confidence is low.
 @group(0) @binding(8) var env_probe: texture_2d<f32>;
+// View-space emitter normals at the chain resolution with box-averaged MIPs 1-4 (unnormalized
+// averages; zero where the scene had no normal), built beside the radiance chain.
+@group(0) @binding(9) var normal_chain: texture_2d<f32>;
 
 const PI: f32 = 3.141592653589793;
 const HALF_PI: f32 = 1.5707963267948966;
@@ -171,7 +174,8 @@ fn chain_uv(coord: vec2<i32>) -> vec2<f32> {
     return (vec2<f32>(coord) + 0.5) * uniforms.inv_size;
 }
 
-// Decode the view-space authored normal. Used for the receiver AND for every march sample's emitter cosine.
+// Decode the view-space authored normal at full resolution. Used for the receiver and for near
+// march samples' emitter cosine.
 fn load_view_normal(uv: vec2<f32>) -> vec3<f32> {
     let n_dims = vec2<f32>(textureDimensions(scene_normal));
     let texel = clamp(vec2<i32>(uv * n_dims), vec2<i32>(0i), vec2<i32>(n_dims) - vec2<i32>(1i));
@@ -273,6 +277,28 @@ fn load_sample_radiance(uv: vec2<f32>, sample_mip_level: f32) -> vec3<f32> {
     return textureLoad(color_chain, coords, mip_level).rgb;
 }
 
+// A march sample's emitter normal. Near samples (MIP 0, within about 14 pixels) read the
+// full-resolution target at the sample's own pixel: on thin geometry such as grass blades, the
+// chain texel's jittered pixel can belong to a different surface, which dimmed the synthetic grass
+// bounce by 10%. Distant samples read the normal chain at the same MIP level as their depth and
+// radiance, where the texel averages the span the sector sees. Their scattered full-res reads
+// thrashed the cache: on the RX 9070 XT at 2560x1440 the emitter normal fetch cost 0.17 ms of a
+// 1.41 ms march.
+fn load_emitter_normal(uv: vec2<f32>, sample_mip_level: f32) -> vec3<f32> {
+    let mip_level = i32(sample_mip_level + 0.5);
+    if mip_level == 0 {
+        return load_view_normal(uv);
+    }
+    let mip_size = max(vec2<i32>(uniforms.size) >> vec2<u32>(u32(mip_level)), vec2<i32>(1i));
+    let coords = clamp(vec2<i32>(uv * vec2<f32>(mip_size)), vec2<i32>(0i), mip_size - 1i);
+    let n = textureLoad(normal_chain, coords, mip_level).xyz;
+    let len2 = dot(n, n);
+    if len2 < 1.0e-6 {
+        return vec3<f32>(0.0);
+    }
+    return n * inverseSqrt(len2);
+}
+
 // The bounce contribution of one march sample (paper Algorithm 1 line 23): radiance times the
 // newly-un-occluded sector fraction (receiver cosine folded into the warped sectors - see the
 // header note) times the EMITTER cosine (surfaces facing away from the receiver send no light).
@@ -282,7 +308,7 @@ fn load_sample_radiance(uv: vec2<f32>, sample_mip_level: f32) -> vec3<f32> {
 fn sample_bounce(sample_uv: vec2<f32>, mip: f32, sample_pos: vec3<f32>, pixel_pos: vec3<f32>,
     newly: u32) -> vec3<f32> {
     let l = normalize(sample_pos - pixel_pos);
-    let emitter_cos = clamp(dot(load_view_normal(sample_uv), -l), 0.0, 1.0);
+    let emitter_cos = clamp(dot(load_emitter_normal(sample_uv, mip), -l), 0.0, 1.0);
     if emitter_cos <= 0.0 {
         return vec3<f32>(0.0);
     }
