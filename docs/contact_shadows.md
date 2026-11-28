@@ -1,6 +1,6 @@
 # Contact Shadows
 
-Mod id `dev.automata.contact_shadows`, version 0.2.0. **Experimental.** Built so far only on the
+Mod id `dev.automata.contact_shadows`, version 0.3.0. **Experimental.** Built so far only on the
 `contact-shadows` branch and tested only on the SteamOS capture setup (v2.0.3, Vulkan, RX 9070 XT).
 
 ## What it does
@@ -65,8 +65,8 @@ composite.
 | `facingOnly` | on | shadow only light-facing surfaces (needs the normal snapshot) |
 | `terminatorSoftness` | 20 % | n·l band, 0–100 % → 0.02–0.5 |
 | `lightLog` | off | log the light direction every 600 frames; it is always logged on a sun/moon switch |
-| `length` / `lengthFar` | 20 / 40 px | near and far trace length; ramps over `lengthRampStart`–`lengthRampEnd` (3000–12000) |
-| `thickness` | 50 | occluder thickness, 1/10000 of the remaining depth range |
+| `length` / `lengthFar` | 60 / 60 px | near and far trace length (60 = the full trace, no falloff); ramps over `lengthRampStart`–`lengthRampEnd` (3000–12000) when they differ |
+| `thickness` | 200 | occluder thickness, 1/10000 of the remaining depth range |
 | `edgeThreshold` | 200 | depth edge detection, same units |
 | `contrast` | 4 | |
 | `ignoreEdges` | off | |
@@ -74,5 +74,17 @@ composite.
 | `distanceFade`, `fadeStart`, `fadeEnd` | on, 8000, 25000 | world units from the camera |
 | `debugMode` | 0 | 1 = Shadow Mask, 2 = Edge Mask, 3 = Raw Trace |
 
-These defaults came with the Realtime Sun Shadows port, except Strength. They have not been tuned
-on their own yet.
+## Tuning notes (2026-11-28, 2560×1440)
+
+The Realtime Sun Shadows defaults (length 20/40 px, thickness 50) were tuned for a term that only
+adds detail on top of a shadow map. On their own, at 1440p, they gave thin lines at contact points
+and almost no cast shadow. 0.3.0 uses the full 60 px trace and four times the thickness. In Ordon
+Village that gives visible ground shadows from fence rails, posts, the tree trunk, the NPC and the
+goat. In Faron Woods the flowers are grounded. Link's cap and hair show no facet banding with
+**Sunlit Surfaces Only** on. Sweep at a fixed noon light, share of frame darkened by more than 10%:
+defaults 6.5%, length 60 + thickness 200 10.2%, thickness 500 9.7% (no gain).
+
+**Captures need a settled camera.** After `--load-save`, the camera turns for about 15 s. The light
+log showed it going from facing away from the sun to facing toward it. Capture at 25 s or later,
+otherwise view-space reasoning about the light is wrong. The light direction itself is correct.
+Bend's trace and the authored-normal gate agree on it once the camera has settled.

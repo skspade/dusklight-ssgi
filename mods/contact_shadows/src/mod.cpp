@@ -628,7 +628,7 @@ bool push_trace(const GfxResolvedTargets& resolved, const CameraInfo& camera,
     // Thickness and edge threshold are hundredths of a percent of the remaining depth range
     // (Bend's recommended 0.5% / 2% = 50 / 200).
     uniforms.surface_thickness =
-        static_cast<float>(std::clamp<int64_t>(get_int_option(g_cvarThickness, 50), 5, 500)) /
+        static_cast<float>(std::clamp<int64_t>(get_int_option(g_cvarThickness, 200), 5, 500)) /
         10000.0f;
     uniforms.bilinear_threshold =
         static_cast<float>(
@@ -644,8 +644,8 @@ bool push_trace(const GfxResolvedTargets& resolved, const CameraInfo& camera,
     // to the ray distance, so contact detail keeps full strength while facet-scale banding on
     // curved surfaces fades out. It ramps from the near to the far length with the receiver's
     // camera distance, so distant ground gets a longer trace than nearby characters.
-    const int64_t length = std::clamp<int64_t>(get_int_option(g_cvarLength, 20), 4, 60);
-    const int64_t lengthFar = std::clamp<int64_t>(get_int_option(g_cvarLengthFar, 40), 4, 60);
+    const int64_t length = std::clamp<int64_t>(get_int_option(g_cvarLength, 60), 4, 60);
+    const int64_t lengthFar = std::clamp<int64_t>(get_int_option(g_cvarLengthFar, 60), 4, 60);
     uniforms.range_falloff = length >= 60 ? 0.0f : 1.0f / static_cast<float>(length);
     uniforms.range_falloff_far = lengthFar >= 60 ? 0.0f : 1.0f / static_cast<float>(lengthFar);
     const float rampStart = static_cast<float>(
@@ -1032,11 +1032,11 @@ MOD_EXPORT ModResult mod_initialize(ModError* error) {
     } intOptions[] = {
         {"strength", 50, &g_cvarStrength},
         {"moonStrength", 50, &g_cvarMoonStrength},
-        {"length", 20, &g_cvarLength},
-        {"lengthFar", 40, &g_cvarLengthFar},
+        {"length", 60, &g_cvarLength},
+        {"lengthFar", 60, &g_cvarLengthFar},
         {"lengthRampStart", 3000, &g_cvarLengthRampStart},
         {"lengthRampEnd", 12000, &g_cvarLengthRampEnd},
-        {"thickness", 50, &g_cvarThickness},
+        {"thickness", 200, &g_cvarThickness},
         {"edgeThreshold", 200, &g_cvarEdgeThreshold},
         {"contrast", 4, &g_cvarContrast},
         {"bias", 0, &g_cvarBias},
