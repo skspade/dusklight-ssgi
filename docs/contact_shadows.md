@@ -110,3 +110,24 @@ light for its own actor shadow (`dKy_setLight_nowroom` area, `d_kankyo.cpp`).
   - a ring for a hidden light;
   - a thin circle for its reach, taking `power` as a world radius. That reading of `power` is an
     unverified assumption.
+
+### Survey results (2026-11-28, v2.0.3, 0.4.0-survey build)
+
+| Room | Lights (power > 0) | Notes |
+| :-- | :-- | :-- |
+| Link's House `R_SP01` 4 | 1 | hearth fire, colour (175, 93, 0), power 500, flicker on |
+| Rusl's House `R_SP01` 5 | 1 | same fire type |
+| Sera's Sundries `R_SP01` 1 | 0 | |
+| Elde Inn `R_SP109` 2 | 1 | fire, (188, 102, 66), power 500 |
+| Renado's Sanctuary `R_SP109` 0 | 0 | |
+| Forest Temple `D_MN05` 0 | 15 | torches, (188, 102, 66), power 500; one (140, 85, 30) power 1500 near the entrance |
+| Forest Temple `D_MN05` 1 | 9 | torches, plus one (161, 127, 46) power 1000 |
+
+- **No stage-file lights.** Every room reported 0 stage-file entries. All lights come from objects
+  (fires, torches).
+- **Link's own light.** Every room has one more light at Link's position, colour (80, 80, 200),
+  power 0. This is his player light slot, with no lantern lit.
+- **The game's indoor shadow light** (`field_0x10a0`, `shadow_mode`) was unset in every room.
+- **Positions are right.** Light Markers put each light on its fixture: braziers beside the Forest
+  Temple doorway, the stove in Link's house. Every fixture light sits inside its brazier's geometry
+  (the ring marker).
