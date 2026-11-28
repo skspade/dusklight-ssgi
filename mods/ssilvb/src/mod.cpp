@@ -377,11 +377,12 @@ void quality_counts(int64_t quality, float& sliceCount, float& stepsPerSide) {
         break;
     default:
     case 2:
-        // Three slices, not four: on the RX 9070 XT at 2560x1440 the fourth slice cost 0.31 ms
-        // of a 2.3 ms chain, over the 2 ms budget. Slice angles rotate every frame, so a slice
-        // only adds per-frame noise that temporal accumulation removes. Steps set the reach and
-        // the bounce brightness, so they stay at six.
-        sliceCount = 3.0f;
+        // Two slices, not four: on the RX 9070 XT at 2560x1440 each slice costs 0.31 ms, and four
+        // slices took the chain to 2.33 ms p95, over the 2 ms budget (three: 2.01 ms). Slice
+        // angles rotate every frame, so dropping slices raised still-frame noise by a fifth and
+        // left the GI level unchanged. Steps set the reach and the bounce brightness, so they
+        // stay at six; Low's three steps dim the bounce by 40%.
+        sliceCount = 2.0f;
         stepsPerSide = 6.0f;
         break;
     case 3:
