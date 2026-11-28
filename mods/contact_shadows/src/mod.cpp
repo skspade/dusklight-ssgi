@@ -70,6 +70,7 @@ ConfigVarHandle g_cvarIndoorDisable = 0;
 ConfigVarHandle g_cvarFacingOnly = 0;
 ConfigVarHandle g_cvarTerminator = 0;
 ConfigVarHandle g_cvarLightLog = 0;
+ConfigVarHandle g_cvarDaytimeOverride = 0;
 ConfigVarHandle g_cvarDebugView = 0;
 
 GfxComputeTypeHandle g_computeType = 0;
@@ -112,6 +113,7 @@ bool g_loggedIndoor = false;
 bool g_lastIndoor = false;
 uint64_t g_frameCount = 0;
 int g_lastLightKind = -1;  // -1 = none logged yet, 0 = sun, 1 = moon
+float g_lastLightCoordinate[4] = {};  // Bend light coordinate of the last trace, for the log
 
 // Mirror of the WGSL SssUniforms struct (keep in sync with res/bend_sss.wgsl). One slot is pushed
 // per Bend dispatch: the light coordinate and tuning are shared, the wave offset is per dispatch.
@@ -251,7 +253,12 @@ void sun_moon_offset(float daytime, float out[3]) {
 // Direction toward the sun, or the moon when the sun is below the horizon, plus a horizon fade
 // (elevation below ~11 degrees fades out). False = no light to cast from.
 bool compute_light(float outDirToLight[3], float& outFade, bool& outMoon) {
-    const float daytime = wrap_daytime(dKy_getEnvlight()->daytime);
+    // Diagnostic: a Daytime Override (degrees, 0-359; -1 = off) moves only this mod's light, so the
+    // trace can be checked under a high sun in any scene. The game's own time is untouched.
+    const int64_t daytimeOverride = get_int_option(g_cvarDaytimeOverride, -1);
+    const float daytime = wrap_daytime(daytimeOverride >= 0
+            ? static_cast<float>(std::min<int64_t>(daytimeOverride, 359))
+            : dKy_getEnvlight()->daytime);
     float offset[3];
     sun_moon_offset(daytime, offset);
     outMoon = false;
@@ -616,6 +623,8 @@ bool push_trace(const GfxResolvedTargets& resolved, const CameraInfo& camera,
     SssUniforms uniforms{};
     std::memcpy(uniforms.light_coordinate, dispatchList.LightCoordinate_Shader,
         sizeof(uniforms.light_coordinate));
+    std::memcpy(g_lastLightCoordinate, dispatchList.LightCoordinate_Shader,
+        sizeof(g_lastLightCoordinate));
     // Thickness and edge threshold are hundredths of a percent of the remaining depth range
     // (Bend's recommended 0.5% / 2% = 50 / 200).
     uniforms.surface_thickness =
@@ -763,19 +772,24 @@ void on_scene_after_opaque(ModContext*, const GfxStageContext* stageCtx, void*) 
     // Logged when the sun/moon switches and, with Light Log on, every 600 frames.
     ++g_frameCount;
     const int lightKind = moon ? 1 : 0;
-    if (lightKind != g_lastLightKind ||
+    // Also logged at frames 300, 600, 900 and 1200 of a session: the first frame's camera is often
+    // still the loading one.
+    const bool earlyLog = g_frameCount <= 1200 && g_frameCount % 300 == 0;
+    if (lightKind != g_lastLightKind || earlyLog ||
         (get_bool_option(g_cvarLightLog, false) && g_frameCount % 600 == 0))
     {
         g_lastLightKind = lightKind;
         char msg[256];
         std::snprintf(msg, sizeof(msg),
             "%s: daytime %.1f, toward light world (%.2f, %.2f, %.2f) view (%.2f, %.2f, %.2f), "
-            "fade %.2f, normals %s",
+            "screen (%.0f, %.0f) w %+.0f, fade %.2f, normals %s",
             moon ? "moon" : "sun", static_cast<double>(dKy_getEnvlight()->daytime),
             static_cast<double>(dirToLight[0]), static_cast<double>(dirToLight[1]),
             static_cast<double>(dirToLight[2]), static_cast<double>(uniforms.light_view[0]),
             static_cast<double>(uniforms.light_view[1]), static_cast<double>(uniforms.light_view[2]),
-            static_cast<double>(fade), sceneNormal != nullptr ? "yes" : "no");
+            static_cast<double>(g_lastLightCoordinate[0]),
+            static_cast<double>(g_lastLightCoordinate[1]),
+            static_cast<double>(g_lastLightCoordinate[3]), static_cast<double>(fade), sceneNormal != nullptr ? "yes" : "no");
         svc_log->info(mod_ctx, msg);
     }
 
@@ -913,6 +927,10 @@ ModResult build_controls_tab(
         kDebugOptions, 4);
     add_toggle(right, "Light Log", g_cvarLightLog,
         "Writes the sun or moon direction to the log every 600 frames.");
+    add_number(right, "Daytime Override", g_cvarDaytimeOverride,
+        "Moves only this mod's light to the given time of day, in degrees (180 = noon). -1 uses "
+        "the game's time. For checking the trace; the game's own time is untouched.",
+        -1, 359, 15, nullptr);
     return MOD_OK;
 }
 
@@ -1026,6 +1044,7 @@ MOD_EXPORT ModResult mod_initialize(ModError* error) {
         {"fadeEnd", 25000, &g_cvarFadeEnd},
         {"skyTint", 0, &g_cvarTint},
         {"terminatorSoftness", 20, &g_cvarTerminator},
+        {"daytimeOverride", -1, &g_cvarDaytimeOverride},
         {"debugMode", 0, &g_cvarDebugView},
     };
     for (const auto& opt : intOptions) {
@@ -1101,7 +1120,7 @@ MOD_EXPORT ModResult mod_shutdown(ModError*) {
     g_cvarThickness = g_cvarEdgeThreshold = g_cvarContrast = g_cvarIgnoreEdges = g_cvarBias = 0;
     g_cvarDistanceFade = g_cvarFadeStart = g_cvarFadeEnd = g_cvarTint = 0;
     g_cvarIndoorDisable = g_cvarDebugView = 0;
-    g_cvarFacingOnly = g_cvarTerminator = g_cvarLightLog = 0;
+    g_cvarFacingOnly = g_cvarTerminator = g_cvarLightLog = g_cvarDaytimeOverride = 0;
     g_computeType = 0;
     g_drawType = 0;
     g_afterOpaqueHook = g_afterHudHook = 0;
