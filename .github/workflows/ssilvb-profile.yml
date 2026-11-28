@@ -1,5 +1,6 @@
 name: Dusklight v2.0.3 profiling host
 on:
+  workflow_dispatch:
   push:
     paths: ['.github/workflows/ssilvb-profile.yml']
 permissions:

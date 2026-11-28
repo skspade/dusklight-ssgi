@@ -1,5 +1,7 @@
 # Dusklight Graphics Mods
 
+**Working on SSILVB for v2.0.3?** Start with the [SteamOS handoff](HANDOFF.md) for the Linux builds and the first in-game test. The installation instructions below describe automata-rtx’s original mod releases.
+
 Graphics mods for [Dusklight](https://github.com/TwilitRealm/dusklight), the Twilight Princess
 PC/mobile port. Built on the official [Dusklight mod template](https://github.com/TwilitRealm/mod-template).
 
