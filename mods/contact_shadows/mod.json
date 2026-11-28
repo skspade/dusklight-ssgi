@@ -1,0 +1,7 @@
+{
+  "id": "dev.automata.contact_shadows",
+  "name": "Contact Shadows",
+  "version": "0.1.0",
+  "author": "automata.",
+  "description": "Short screen-space sun and moon shadows from everything on screen, including world geometry such as signs, fences and posts whose lighting the game bakes. Bend Studio's Days Gone screen-space shadows (Apache-2.0), split out of the Realtime Sun Shadows mod: no shadow map, no draw-list replay, no hooks."
+}

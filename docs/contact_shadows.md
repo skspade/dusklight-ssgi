@@ -1,0 +1,68 @@
+# Contact Shadows
+
+Mod id `dev.automata.contact_shadows`, version 0.1.0. **Experimental.** Built so far only on the
+`contact-shadows` branch and tested only on the SteamOS capture setup (v2.0.3, Vulkan, RX 9070 XT).
+
+## What it does
+
+The game bakes the lighting on its world geometry. Only characters get real-time shadows, so
+signs, fences, posts and rocks never cast a sun shadow. This mod adds short screen-space shadows
+from everything on screen. It traces the depth buffer toward the sun, or toward the moon at night,
+and darkens what it finds occluded.
+
+It is the screen-space half of the unreleased Realtime Sun Shadows mod
+(`docs/unreleased/realtime_sun_shadows.md`), split out with nothing else:
+
+- Bend Studio's Days Gone screen-space shadows. `res/bend_sss.wgsl` and `src/bend_sss_cpu.h` are
+  copied unchanged from that mod. The licence is Apache-2.0 (`res/licenses/`).
+- A multiply composite (`res/composite.wgsl`).
+
+It has no shadow map, no draw-list replay and no hooks. It is game-linked only to read three
+things: the time of day and sky colour from `g_env_light`, and the indoor flag from
+`dKy_Indoor_check`. All three are read on the game thread at `GFX_STAGE_SCENE_AFTER_OPAQUE`.
+
+A screen-space trace has these limits:
+
+- **Shadow length.** Shadows reach at most 60 render pixels from the caster.
+- **Off-screen casters.** Anything outside the frame casts nothing.
+- **Hidden surfaces.** It sees only the front surface of each object.
+
+So it produces contact shadows (the ground under a fence post, the base of a sign, the side of a
+rock), not a full fence shadow across a path.
+
+## Per frame
+
+1. **Gate.** Disabled, no 3D scene (`dComIfGd_getOpaList*` null), or an indoor stage with
+   **Disable Indoors** on: draw nothing.
+2. **Light direction.** The direction comes from `dScnKy_env_light_c::setSunpos`'s own formula,
+   evaluated on `g_env_light.daytime`. When the sun is below the horizon, it uses the moon
+   (daytime + 180). Strength fades out below about 11° of elevation.
+3. **Resolve.** It resolves depth only. It requests no normals.
+4. **Trace.** Up to 8 Bend dispatches write an R32Float visibility texture (1 = lit).
+5. **Composite.** A multiply draw goes into the scene pass:
+   `1 - strength * (1 - visibility) * distance_fade`, optionally tinted toward the sky colour.
+   Its pipelines are built lazily and rebuilt on `layout.key`.
+
+Debug views (**Shadow Mask**, **Edge Mask**) draw at `GFX_STAGE_FRAME_AFTER_HUD` instead of the
+composite.
+
+## Options
+
+| Name | Default | Notes |
+| :-- | :-- | :-- |
+| `effectEnabled` | on | |
+| `strength` | 50 % | darkening of a fully shadowed pixel |
+| `moonStrength` | 50 % | share of `strength` at night |
+| `skyTint` | 0 % | tints shadows toward `vrbox_sky_col` (peak-normalized, never brightens) |
+| `indoorDisable` | on | indoor stages have no sun |
+| `length` / `lengthFar` | 20 / 40 px | near and far trace length; ramps over `lengthRampStart`–`lengthRampEnd` (3000–12000) |
+| `thickness` | 50 | occluder thickness, 1/10000 of the remaining depth range |
+| `edgeThreshold` | 200 | depth edge detection, same units |
+| `contrast` | 4 | |
+| `ignoreEdges` | off | |
+| `bias` | 0 % | receiver bias; blunt |
+| `distanceFade`, `fadeStart`, `fadeEnd` | on, 8000, 25000 | world units from the camera |
+| `debugMode` | 0 | 1 = Shadow Mask, 2 = Edge Mask |
+
+These defaults came with the Realtime Sun Shadows port, except Strength. They have not been tuned
+on their own yet.

@@ -59,9 +59,11 @@ endif ()
 add_subdirectory(mods/vbao)
 add_subdirectory(mods/smaa)
 add_subdirectory(mods/deferred_fog)
+add_subdirectory(mods/contact_shadows)
 
 # deferred_fog is game-linked: after any pin bump, re-check its ten DEFINE_HOOK targets by name in
 # the new tree and test it in-game; a clean compile does not prove the hooks resolve.
+# contact_shadows is game-linked without hooks: it reads g_env_light and calls dKy_Indoor_check.
 
 # Unreleased mods, kept out of the build until ported to this platform (docs/unreleased/README.md):
 #   realtime_sun_shadows  still use the retired depth_to_normal service (their include path

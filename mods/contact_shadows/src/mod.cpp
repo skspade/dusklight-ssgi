@@ -1,0 +1,1051 @@
+// Contact Shadows - short screen-space sun and moon shadows from everything on screen, including
+// the world geometry (signs, fences, posts, rocks) whose lighting the game bakes.
+//
+// This is the screen-space half of the unreleased Realtime Sun Shadows mod, split out on its own:
+// Bend Studio's Days Gone screen-space shadows (Apache-2.0, res/licenses/) trace the depth
+// snapshot toward the projected sun, and a multiply composite darkens what the trace finds
+// occluded. There is no shadow map, no draw-list replay and no hook: the mod is game-linked only
+// to read the sun's position (g_env_light) and the indoor flag, both on the game thread.
+//
+// Per frame, at GFX_STAGE_SCENE_AFTER_OPAQUE (game thread): read the sun or moon direction,
+// resolve depth, push one compute task (up to 8 Bend dispatches into a mod-owned visibility
+// texture), then push the multiply composite into the scene pass. A selected debug view replaces
+// the composite and is drawn at GFX_STAGE_FRAME_AFTER_HUD. The compute and draw callbacks run on
+// the render worker with only their payload and wgpu calls.
+
+#include "global.h"
+
+#include "bend_sss_cpu.h"
+
+#include "d/d_com_inf_game.h"
+#include "d/d_kankyo.h"
+#include "mods/service.hpp"
+#include "mods/svc/camera.h"
+#include "mods/svc/config.h"
+#include "mods/svc/gfx.h"
+
+#include "gfx_scene_pass.h"
+#include "mods/svc/log.h"
+#include "mods/svc/resource.h"
+#include "mods/svc/ui.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <initializer_list>
+#include <type_traits>
+#include <utility>
+#include <vector>
+#include <webgpu/webgpu.h>
+
+DEFINE_MOD();
+IMPORT_SERVICE(LogService, svc_log);
+IMPORT_SERVICE(ConfigService, svc_config);
+IMPORT_SERVICE(ResourceService, svc_resource);
+IMPORT_SERVICE(UiService, svc_ui);
+IMPORT_SERVICE(GfxService, svc_gfx);
+IMPORT_SERVICE(CameraService, svc_camera);
+
+namespace {
+
+ConfigVarHandle g_cvarEnabled = 0;
+ConfigVarHandle g_cvarStrength = 0;
+ConfigVarHandle g_cvarMoonStrength = 0;
+ConfigVarHandle g_cvarLength = 0;
+ConfigVarHandle g_cvarLengthFar = 0;
+ConfigVarHandle g_cvarLengthRampStart = 0;
+ConfigVarHandle g_cvarLengthRampEnd = 0;
+ConfigVarHandle g_cvarThickness = 0;
+ConfigVarHandle g_cvarEdgeThreshold = 0;
+ConfigVarHandle g_cvarContrast = 0;
+ConfigVarHandle g_cvarIgnoreEdges = 0;
+ConfigVarHandle g_cvarBias = 0;
+ConfigVarHandle g_cvarDistanceFade = 0;
+ConfigVarHandle g_cvarFadeStart = 0;
+ConfigVarHandle g_cvarFadeEnd = 0;
+ConfigVarHandle g_cvarTint = 0;
+ConfigVarHandle g_cvarIndoorDisable = 0;
+ConfigVarHandle g_cvarDebugView = 0;
+
+GfxComputeTypeHandle g_computeType = 0;
+GfxDrawTypeHandle g_drawType = 0;
+GfxStageHookHandle g_afterOpaqueHook = 0;
+GfxStageHookHandle g_afterHudHook = 0;
+UiWindowHandle g_controlsWindow = 0;
+
+ResourceBuffer g_sssSource = RESOURCE_BUFFER_INIT;
+ResourceBuffer g_compositeSource = RESOURCE_BUFFER_INIT;
+
+GfxDeviceInfo g_deviceInfo = GFX_DEVICE_INFO_INIT;
+WGPUComputePipeline g_sssPipeline = nullptr;
+WGPUBindGroupLayout g_sssLayout = nullptr;
+WGPURenderPipeline g_compositePipeline = nullptr;
+WGPURenderPipeline g_compositeDebugPipeline = nullptr;
+WGPUBindGroupLayout g_compositeLayout = nullptr;
+WGPUBindGroupLayout g_compositeDebugLayout = nullptr;
+// Identity of the scene pass the composite pipelines were built for; see ensure_composite_pipelines.
+uint64_t g_sceneLayoutKey = 0;
+bool g_sceneLayoutValid = false;
+
+// Visibility target (screen-sized, 1 = lit), recreated when the render size changes. Old targets
+// are kept for 4 frames before release, because payloads holding their views may still be in
+// flight on the render worker.
+struct SssTarget {
+    uint32_t width = 0;
+    uint32_t height = 0;
+    WGPUTexture texture = nullptr;
+    WGPUTextureView view = nullptr;
+};
+SssTarget g_target;
+struct RetiredTarget {
+    SssTarget target;
+    int framesLeft = 0;
+};
+std::vector<RetiredTarget> g_retiredTargets;
+
+bool g_loggedIndoor = false;
+bool g_lastIndoor = false;
+
+// Mirror of the WGSL SssUniforms struct (keep in sync with res/bend_sss.wgsl). One slot is pushed
+// per Bend dispatch: the light coordinate and tuning are shared, the wave offset is per dispatch.
+struct SssUniforms {
+    float light_coordinate[4];
+    int32_t wave_offset[2];
+    float surface_thickness;
+    float bilinear_threshold;
+    float shadow_contrast;
+    uint32_t ignore_edge_pixels;
+    uint32_t debug_mode;
+    float receiver_bias;
+    float range_falloff;      // 1 / near shadow length (0 = full 60px trace)
+    float range_falloff_far;  // 1 / far shadow length, reached at length_ramp_end
+    float length_ramp_start;  // world distance where the near->far length ramp begins
+    float length_ramp_end;    // world distance where the far length is reached
+    float world_from_proj[16];  // scene depth unproject, for the receiver's camera distance
+    float camera_eye[3];
+    float length_ramp_enabled;  // 1 = ramp the shadow length by receiver camera distance
+};
+static_assert(sizeof(SssUniforms) == 144);
+static_assert(sizeof(SssUniforms) % 16 == 0);
+
+// Mirror of the WGSL Uniforms struct in res/composite.wgsl.
+struct CompositeUniforms {
+    float world_from_proj[16];
+    float camera_eye[3];
+    float strength;
+    float tint[3];
+    float tint_strength;
+    float fade_start;
+    float fade_end;
+    uint32_t debug_mode;
+    uint32_t pad;
+};
+static_assert(sizeof(CompositeUniforms) == 112);
+static_assert(sizeof(CompositeUniforms) % 16 == 0);
+
+struct ComputePayload {
+    WGPUTextureView sceneDepth;  // frame-pooled
+    WGPUTextureView shadowOut;   // mod-owned visibility target
+    uint32_t uniformSize;
+    uint32_t dispatchCount;       // <= 8 (Bend::DispatchList capacity)
+    uint32_t uniformOffsets[8];   // one uniform slot per dispatch
+    uint32_t workgroupsYZ[8][2];  // dispatch X is always the 64-group wavefront dimension
+};
+static_assert(sizeof(ComputePayload) <= GFX_INLINE_DRAW_PAYLOAD_SIZE);
+static_assert(std::is_trivially_copyable_v<ComputePayload>);
+
+struct DrawPayload {
+    WGPUTextureView sceneDepth;    // frame-pooled
+    WGPUTextureView screenShadow;  // mod-owned visibility target
+    uint32_t uniform_offset;
+    uint32_t uniform_size;
+    uint32_t debug_view;
+};
+static_assert(sizeof(DrawPayload) <= GFX_INLINE_DRAW_PAYLOAD_SIZE);
+static_assert(std::is_trivially_copyable_v<DrawPayload>);
+
+// A debug view is staged by the SCENE_AFTER_OPAQUE hook and drawn at FRAME_AFTER_HUD, so nothing
+// drawn later in the frame covers it. Game thread only.
+DrawPayload g_pendingDebugDraw{};
+bool g_debugDrawPending = false;
+
+int64_t get_int_option(ConfigVarHandle handle, int64_t fallback) {
+    int64_t value = fallback;
+    if (handle == 0 || svc_config->get_int(mod_ctx, handle, &value) != MOD_OK) {
+        return fallback;
+    }
+    return value;
+}
+
+bool get_bool_option(ConfigVarHandle handle, bool fallback) {
+    bool value = fallback;
+    if (handle == 0 || svc_config->get_bool(mod_ctx, handle, &value) != MOD_OK) {
+        return fallback;
+    }
+    return value;
+}
+
+// ---- Sun and moon -------------------------------------------------------------------------------
+// dScnKy_env_light_c::setSunpos (d_kankyo.cpp) places the sun at camera eye + offset(sun_angle)
+// and the moon at offset(moon_angle) with moon_time = daytime + 180. These mirror it so the
+// direction is exact whatever order the game's own update ran in this frame.
+
+constexpr float kSunMoonDistance = 80000.0f;
+constexpr float kSunMoonZDistance = -48000.0f;
+constexpr float kDegToRad = 3.14159265358979f / 180.0f;
+
+float wrap_daytime(float daytime) {
+    if (!std::isfinite(daytime)) {
+        return 180.0f;
+    }
+    float wrapped = std::fmod(daytime, 360.0f);
+    if (wrapped < 0.0f) {
+        wrapped += 360.0f;
+    }
+    return wrapped;
+}
+
+// The game's get_parcent.
+float daytime_percent(float max, float min, float value) {
+    const float range = max - min;
+    if (range == 0.0f) {
+        return 1.0f;
+    }
+    const float percent = 1.0f - ((max - value) / range);
+    return percent < 1.0f ? percent : 1.0f;
+}
+
+float sun_moon_angle(float daytime) {
+    daytime = wrap_daytime(daytime);
+    if (daytime >= 90.0f && daytime <= 270.0f) {
+        return daytime_percent(270.0f, 90.0f, daytime) * 150.0f + 105.0f;
+    }
+    float angle = daytime;
+    if (angle < 90.0f) {
+        angle += 360.0f;
+    }
+    angle = daytime_percent(450.0f, 270.0f, angle) * 210.0f + 255.0f;
+    if (angle > 360.0f) {
+        angle -= 360.0f;
+    }
+    return angle;
+}
+
+void sun_moon_offset(float daytime, float out[3]) {
+    const float angle = sun_moon_angle(daytime) * kDegToRad;
+    out[0] = std::sin(angle) * kSunMoonDistance;
+    out[1] = -std::cos(angle) * kSunMoonDistance;
+    out[2] = std::cos(angle) * kSunMoonZDistance;
+}
+
+// Direction toward the sun, or the moon when the sun is below the horizon, plus a horizon fade
+// (elevation below ~11 degrees fades out). False = no light to cast from.
+bool compute_light(float outDirToLight[3], float& outFade, bool& outMoon) {
+    const float daytime = wrap_daytime(dKy_getEnvlight()->daytime);
+    float offset[3];
+    sun_moon_offset(daytime, offset);
+    outMoon = false;
+    if (offset[1] <= 0.0f) {
+        sun_moon_offset(daytime + 180.0f, offset);
+        outMoon = true;
+    }
+    const float length =
+        std::sqrt(offset[0] * offset[0] + offset[1] * offset[1] + offset[2] * offset[2]);
+    if (!(length >= 1.0f)) {
+        return false;
+    }
+    for (int i = 0; i < 3; ++i) {
+        outDirToLight[i] = offset[i] / length;
+    }
+    outFade = std::clamp((outDirToLight[1] - 0.05f) / 0.15f, 0.0f, 1.0f);
+    return outFade > 0.0f;
+}
+
+// The game's skybox colour for the current area, time and weather, max-normalized so it only
+// shifts hue. False (leave white) on a degenerate or near-black sky.
+bool compute_sky_tint(float out[3]) {
+    const dScnKy_env_light_c* envLight = dKy_getEnvlight();
+    const float r = static_cast<float>(envLight->vrbox_sky_col.r);
+    const float g = static_cast<float>(envLight->vrbox_sky_col.g);
+    const float b = static_cast<float>(envLight->vrbox_sky_col.b);
+    if (!std::isfinite(r + g + b)) {
+        return false;
+    }
+    const float peak = std::max(r, std::max(g, b));
+    if (peak < 1.0f) {
+        return false;
+    }
+    out[0] = std::clamp(r / peak, 0.0f, 1.0f);
+    out[1] = std::clamp(g / peak, 0.0f, 1.0f);
+    out[2] = std::clamp(b / peak, 0.0f, 1.0f);
+    return true;
+}
+
+// The opaque draw lists exist only once a 3D scene is set up; 2D screens (logo, file select) fire
+// the stage hooks too, and the environment state may not be meaningful there.
+bool scene_ready() {
+    return dComIfGd_getOpaListBG() != nullptr && dComIfGd_getOpaList() != nullptr &&
+           dComIfGd_getOpaListDark() != nullptr && dComIfGd_getXluListBG() != nullptr &&
+           dComIfGd_getListPacket() != nullptr;
+}
+
+// dKy_Indoor_check() reads dComIfGp_getStage()->getStagInfo() with no null check, and the stage
+// info is null before a stage loads (the draw lists already exist then), so check it here.
+bool indoors() {
+    dStage_stageDt_c* stage = dComIfGp_getStage();
+    if (stage == nullptr || stage->getStagInfo() == nullptr) {
+        return false;
+    }
+    return dKy_Indoor_check() != 0;
+}
+
+// ---- Pipelines and targets ----------------------------------------------------------------------
+
+WGPUShaderModule create_shader_module(const char* label, const ResourceBuffer& source) {
+    WGPUShaderSourceWGSL wgsl = WGPU_SHADER_SOURCE_WGSL_INIT;
+    wgsl.code = {static_cast<const char*>(source.data), source.size};
+    WGPUShaderModuleDescriptor moduleDesc = WGPU_SHADER_MODULE_DESCRIPTOR_INIT;
+    moduleDesc.nextInChain = &wgsl.chain;
+    moduleDesc.label = {label, WGPU_STRLEN};
+    return wgpuDeviceCreateShaderModule(g_deviceInfo.device, &moduleDesc);
+}
+
+bool build_sss_pipeline() {
+    WGPUShaderModule module = create_shader_module("contact shadows trace", g_sssSource);
+    if (module == nullptr) {
+        return false;
+    }
+    WGPUComputePipelineDescriptor pipelineDesc = WGPU_COMPUTE_PIPELINE_DESCRIPTOR_INIT;
+    pipelineDesc.label = {"contact shadows trace", WGPU_STRLEN};
+    pipelineDesc.compute.module = module;
+    pipelineDesc.compute.entryPoint = {"cs_main", WGPU_STRLEN};
+    g_sssPipeline = wgpuDeviceCreateComputePipeline(g_deviceInfo.device, &pipelineDesc);
+    wgpuShaderModuleRelease(module);
+    if (g_sssPipeline == nullptr) {
+        return false;
+    }
+    g_sssLayout = wgpuComputePipelineGetBindGroupLayout(g_sssPipeline, 0);
+    return g_sssLayout != nullptr;
+}
+
+bool build_composite_pipeline(const gfx_compat::ScenePassLayout& sceneLayout, bool blend,
+    WGPURenderPipeline& outPipeline, WGPUBindGroupLayout& outLayout) {
+    WGPUShaderModule module = create_shader_module("contact shadows composite", g_compositeSource);
+    if (module == nullptr) {
+        return false;
+    }
+    // Multiply blend: scene colour *= shadow; scene alpha untouched.
+    WGPUBlendState blendState{
+        .color =
+            {
+                .operation = WGPUBlendOperation_Add,
+                .srcFactor = WGPUBlendFactor_Dst,
+                .dstFactor = WGPUBlendFactor_Zero,
+            },
+        .alpha =
+            {
+                .operation = WGPUBlendOperation_Add,
+                .srcFactor = WGPUBlendFactor_Zero,
+                .dstFactor = WGPUBlendFactor_One,
+            },
+    };
+    // The pipeline must match the scene pass's attachments as they are now (a second,
+    // renderer-owned target appears once any mod requests normals). Targets the mod does not own
+    // come back write-masked off, so only scene colour is written.
+    gfx_compat::ScenePassLayout layout = sceneLayout;
+    if (blend) {
+        layout.color_targets[0].blend = &blendState;
+    }
+    WGPUFragmentState fragment = WGPU_FRAGMENT_STATE_INIT;
+    fragment.module = module;
+    fragment.entryPoint = {"fs_main", WGPU_STRLEN};
+    fragment.targetCount = layout.color_target_count;
+    fragment.targets = layout.color_targets;
+    WGPUDepthStencilState depthStencil = WGPU_DEPTH_STENCIL_STATE_INIT;
+    depthStencil.format = layout.depth_format;
+    depthStencil.depthWriteEnabled = WGPUOptionalBool_False;
+    depthStencil.depthCompare = WGPUCompareFunction_Always;
+
+    WGPURenderPipelineDescriptor pipelineDesc = WGPU_RENDER_PIPELINE_DESCRIPTOR_INIT;
+    pipelineDesc.label = {
+        blend ? "contact shadows composite" : "contact shadows composite (debug)", WGPU_STRLEN};
+    pipelineDesc.vertex.module = module;
+    pipelineDesc.vertex.entryPoint = {"vs_main", WGPU_STRLEN};
+    pipelineDesc.primitive.topology = WGPUPrimitiveTopology_TriangleList;
+    pipelineDesc.depthStencil = &depthStencil;
+    pipelineDesc.multisample.count = layout.sample_count;
+    pipelineDesc.fragment = &fragment;
+    outPipeline = wgpuDeviceCreateRenderPipeline(g_deviceInfo.device, &pipelineDesc);
+    wgpuShaderModuleRelease(module);
+    if (outPipeline == nullptr) {
+        return false;
+    }
+    outLayout = wgpuRenderPipelineGetBindGroupLayout(outPipeline, 0);
+    return outLayout != nullptr;
+}
+
+void release_composite_pipelines() {
+    for (auto* pipeline : {&g_compositePipeline, &g_compositeDebugPipeline}) {
+        if (*pipeline != nullptr) {
+            wgpuRenderPipelineRelease(*pipeline);
+            *pipeline = nullptr;
+        }
+    }
+    for (auto* layout : {&g_compositeLayout, &g_compositeDebugLayout}) {
+        if (*layout != nullptr) {
+            wgpuBindGroupLayoutRelease(*layout);
+            *layout = nullptr;
+        }
+    }
+    g_sceneLayoutKey = 0;
+    g_sceneLayoutValid = false;
+}
+
+// Built lazily for the pass the draw is recorded into and rebuilt when GfxDrawContext::layout.key
+// changes: the scene pass gains a normal attachment at runtime once another mod asks for normals,
+// and a pipeline built for the old layout is rejected silently. Never build this at init.
+bool ensure_composite_pipelines(const GfxDrawContext& ctx) {
+    const uint64_t key = gfx_compat::scene_pass_layout_key(ctx);
+    if (g_sceneLayoutValid && key == g_sceneLayoutKey && g_compositePipeline != nullptr &&
+        g_compositeDebugPipeline != nullptr)
+    {
+        return true;
+    }
+    release_composite_pipelines();
+    gfx_compat::ScenePassLayout sceneLayout;
+    if (!gfx_compat::scene_pass_layout_for_draw(ctx, g_deviceInfo, sceneLayout)) {
+        return false;
+    }
+    if (!build_composite_pipeline(sceneLayout, true, g_compositePipeline, g_compositeLayout) ||
+        !build_composite_pipeline(
+            sceneLayout, false, g_compositeDebugPipeline, g_compositeDebugLayout))
+    {
+        release_composite_pipelines();
+        return false;
+    }
+    g_sceneLayoutKey = key;
+    g_sceneLayoutValid = true;
+    return true;
+}
+
+void release_target(SssTarget& target) {
+    if (target.view != nullptr) {
+        wgpuTextureViewRelease(target.view);
+        target.view = nullptr;
+    }
+    if (target.texture != nullptr) {
+        wgpuTextureRelease(target.texture);
+        target.texture = nullptr;
+    }
+    target.width = target.height = 0;
+}
+
+void tick_retired_targets() {
+    for (auto it = g_retiredTargets.begin(); it != g_retiredTargets.end();) {
+        if (--it->framesLeft <= 0) {
+            release_target(it->target);
+            it = g_retiredTargets.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+bool ensure_target(uint32_t width, uint32_t height) {
+    if (g_target.width == width && g_target.height == height && g_target.view != nullptr) {
+        return true;
+    }
+    if (g_target.texture != nullptr) {
+        g_retiredTargets.push_back(RetiredTarget{std::exchange(g_target, SssTarget{}), 4});
+    }
+    WGPUTextureDescriptor texDesc = WGPU_TEXTURE_DESCRIPTOR_INIT;
+    texDesc.label = {"contact shadows visibility", WGPU_STRLEN};
+    texDesc.usage = WGPUTextureUsage_StorageBinding | WGPUTextureUsage_TextureBinding;
+    texDesc.size = {width, height, 1};
+    texDesc.format = WGPUTextureFormat_R32Float;
+    g_target.texture = wgpuDeviceCreateTexture(g_deviceInfo.device, &texDesc);
+    if (g_target.texture != nullptr) {
+        g_target.view = wgpuTextureCreateView(g_target.texture, nullptr);
+    }
+    if (g_target.view == nullptr) {
+        release_target(g_target);
+        return false;
+    }
+    g_target.width = width;
+    g_target.height = height;
+    return true;
+}
+
+// ---- Render worker ------------------------------------------------------------------------------
+
+// The Bend trace: one dispatch per quadrant rectangle from BuildDispatchList, all sharing the depth
+// snapshot and the output.
+void on_compute(
+    ModContext*, const GfxComputeContext* ctx, const void* payload, size_t payloadSize, void*) {
+    if (payloadSize != sizeof(ComputePayload) || ctx == nullptr) {
+        return;
+    }
+    ComputePayload data;
+    std::memcpy(&data, payload, sizeof(data));
+    const uint32_t count = std::min<uint32_t>(data.dispatchCount, 8u);
+    if (data.sceneDepth == nullptr || data.shadowOut == nullptr || g_sssPipeline == nullptr ||
+        count == 0)
+    {
+        return;
+    }
+    WGPUBindGroup groups[8] = {};
+    bool ok = true;
+    for (uint32_t i = 0; i < count; ++i) {
+        WGPUBindGroupEntry entries[3] = {
+            WGPU_BIND_GROUP_ENTRY_INIT, WGPU_BIND_GROUP_ENTRY_INIT, WGPU_BIND_GROUP_ENTRY_INIT};
+        entries[0].binding = 0;
+        entries[0].textureView = data.sceneDepth;
+        entries[1].binding = 1;
+        entries[1].textureView = data.shadowOut;
+        entries[2].binding = 2;
+        entries[2].buffer = ctx->uniform_buffer;
+        entries[2].offset = data.uniformOffsets[i];
+        entries[2].size = data.uniformSize;
+        WGPUBindGroupDescriptor bindGroupDesc = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
+        bindGroupDesc.layout = g_sssLayout;
+        bindGroupDesc.entryCount = 3;
+        bindGroupDesc.entries = entries;
+        groups[i] = wgpuDeviceCreateBindGroup(ctx->device, &bindGroupDesc);
+        ok = ok && groups[i] != nullptr;
+    }
+    if (ok) {
+        WGPUComputePassDescriptor passDesc = WGPU_COMPUTE_PASS_DESCRIPTOR_INIT;
+        passDesc.label = {"contact shadows trace", WGPU_STRLEN};
+        WGPUComputePassEncoder pass = wgpuCommandEncoderBeginComputePass(ctx->encoder, &passDesc);
+        wgpuComputePassEncoderSetPipeline(pass, g_sssPipeline);
+        for (uint32_t i = 0; i < count; ++i) {
+            wgpuComputePassEncoderSetBindGroup(pass, 0, groups[i], 0, nullptr);
+            wgpuComputePassEncoderDispatchWorkgroups(
+                pass, 64, data.workgroupsYZ[i][0], data.workgroupsYZ[i][1]);
+        }
+        wgpuComputePassEncoderEnd(pass);
+        wgpuComputePassEncoderRelease(pass);
+    }
+    for (uint32_t i = 0; i < count; ++i) {
+        if (groups[i] != nullptr) {
+            wgpuBindGroupRelease(groups[i]);
+        }
+    }
+}
+
+// Multiply the shadow over the scene, or draw a debug view opaquely.
+void on_draw(
+    ModContext*, const GfxDrawContext* ctx, const void* payload, size_t payloadSize, void*) {
+    if (payloadSize != sizeof(DrawPayload) || ctx == nullptr ||
+        !ensure_composite_pipelines(*ctx))
+    {
+        return;
+    }
+    DrawPayload data;
+    std::memcpy(&data, payload, sizeof(data));
+    WGPURenderPipeline pipeline =
+        data.debug_view != 0 ? g_compositeDebugPipeline : g_compositePipeline;
+    WGPUBindGroupLayout layout = data.debug_view != 0 ? g_compositeDebugLayout : g_compositeLayout;
+    if (data.sceneDepth == nullptr || data.screenShadow == nullptr || pipeline == nullptr) {
+        return;
+    }
+    WGPUBindGroupEntry entries[3] = {
+        WGPU_BIND_GROUP_ENTRY_INIT, WGPU_BIND_GROUP_ENTRY_INIT, WGPU_BIND_GROUP_ENTRY_INIT};
+    entries[0].binding = 0;
+    entries[0].textureView = data.sceneDepth;
+    entries[1].binding = 1;
+    entries[1].textureView = data.screenShadow;
+    entries[2].binding = 2;
+    entries[2].buffer = ctx->uniform_buffer;
+    entries[2].offset = data.uniform_offset;
+    entries[2].size = data.uniform_size;
+    WGPUBindGroupDescriptor bindGroupDesc = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
+    bindGroupDesc.layout = layout;
+    bindGroupDesc.entryCount = 3;
+    bindGroupDesc.entries = entries;
+    WGPUBindGroup bindGroup = wgpuDeviceCreateBindGroup(ctx->device, &bindGroupDesc);
+    if (bindGroup == nullptr) {
+        return;
+    }
+    wgpuRenderPassEncoderSetPipeline(ctx->pass, pipeline);
+    wgpuRenderPassEncoderSetBindGroup(ctx->pass, 0, bindGroup, 0, nullptr);
+    wgpuRenderPassEncoderDraw(ctx->pass, 3, 1, 0, 0);
+    wgpuBindGroupRelease(bindGroup);
+}
+
+// ---- Game thread --------------------------------------------------------------------------------
+
+// Pushes the Bend dispatches for this frame. False = nothing was traced.
+bool push_trace(const GfxResolvedTargets& resolved, const CameraInfo& camera,
+    const float dirToLight[3], uint32_t debugView) {
+    if (!ensure_target(resolved.width, resolved.height)) {
+        return false;
+    }
+    // Homogeneous light coordinate: proj_from_world x (direction toward the light, 0). A
+    // directional light is a point at infinity (column-major, column vectors, so w = 0 drops the
+    // fourth column).
+    float lightProjection[4];
+    for (int r = 0; r < 4; ++r) {
+        lightProjection[r] = camera.proj_from_world[0 * 4 + r] * dirToLight[0] +
+                             camera.proj_from_world[1 * 4 + r] * dirToLight[1] +
+                             camera.proj_from_world[2 * 4 + r] * dirToLight[2];
+    }
+    int viewport[2] = {static_cast<int>(resolved.width), static_cast<int>(resolved.height)};
+    int minBounds[2] = {0, 0};
+    int maxBounds[2] = {viewport[0], viewport[1]};
+    const Bend::DispatchList dispatchList =
+        Bend::BuildDispatchList(lightProjection, viewport, minBounds, maxBounds);
+    if (dispatchList.DispatchCount <= 0 || dispatchList.DispatchCount > 8) {
+        return false;
+    }
+
+    SssUniforms uniforms{};
+    std::memcpy(uniforms.light_coordinate, dispatchList.LightCoordinate_Shader,
+        sizeof(uniforms.light_coordinate));
+    // Thickness and edge threshold are hundredths of a percent of the remaining depth range
+    // (Bend's recommended 0.5% / 2% = 50 / 200).
+    uniforms.surface_thickness =
+        static_cast<float>(std::clamp<int64_t>(get_int_option(g_cvarThickness, 50), 5, 500)) /
+        10000.0f;
+    uniforms.bilinear_threshold =
+        static_cast<float>(
+            std::clamp<int64_t>(get_int_option(g_cvarEdgeThreshold, 200), 25, 1000)) /
+        10000.0f;
+    uniforms.shadow_contrast =
+        static_cast<float>(std::clamp<int64_t>(get_int_option(g_cvarContrast, 4), 1, 8));
+    uniforms.ignore_edge_pixels = get_bool_option(g_cvarIgnoreEdges, false) ? 1u : 0u;
+    uniforms.debug_mode = debugView == 2u ? 1u : 0u;
+    uniforms.receiver_bias =
+        static_cast<float>(std::clamp<int64_t>(get_int_option(g_cvarBias, 0), 0, 100)) / 100.0f;
+    // Shadow length (pixels, 60 = the full trace): the falloff forgives depth deltas in proportion
+    // to the ray distance, so contact detail keeps full strength while facet-scale banding on
+    // curved surfaces fades out. It ramps from the near to the far length with the receiver's
+    // camera distance, so distant ground gets a longer trace than nearby characters.
+    const int64_t length = std::clamp<int64_t>(get_int_option(g_cvarLength, 20), 4, 60);
+    const int64_t lengthFar = std::clamp<int64_t>(get_int_option(g_cvarLengthFar, 40), 4, 60);
+    uniforms.range_falloff = length >= 60 ? 0.0f : 1.0f / static_cast<float>(length);
+    uniforms.range_falloff_far = lengthFar >= 60 ? 0.0f : 1.0f / static_cast<float>(lengthFar);
+    const float rampStart = static_cast<float>(
+        std::clamp<int64_t>(get_int_option(g_cvarLengthRampStart, 3000), 0, 60000));
+    const float rampEnd = static_cast<float>(
+        std::clamp<int64_t>(get_int_option(g_cvarLengthRampEnd, 12000), 0, 100000));
+    uniforms.length_ramp_start = rampStart;
+    uniforms.length_ramp_end = std::max(rampEnd, rampStart + 1.0f);
+    uniforms.length_ramp_enabled = lengthFar != length ? 1.0f : 0.0f;
+    std::memcpy(uniforms.world_from_proj, camera.world_from_proj, sizeof(uniforms.world_from_proj));
+    std::memcpy(uniforms.camera_eye, camera.eye, sizeof(uniforms.camera_eye));
+
+    ComputePayload payload{};
+    payload.sceneDepth = resolved.depth;
+    payload.shadowOut = g_target.view;
+    for (int i = 0; i < dispatchList.DispatchCount; ++i) {
+        const Bend::DispatchData& dispatch = dispatchList.Dispatch[i];
+        uniforms.wave_offset[0] = dispatch.WaveOffset_Shader[0];
+        uniforms.wave_offset[1] = dispatch.WaveOffset_Shader[1];
+        GfxRange range{0, 0};
+        if (svc_gfx->push_uniform(mod_ctx, &uniforms, sizeof(uniforms), &range) != MOD_OK) {
+            return false;
+        }
+        payload.uniformOffsets[i] = range.offset;
+        payload.uniformSize = range.size;
+        payload.workgroupsYZ[i][0] = static_cast<uint32_t>(dispatch.WaveCount[1]);
+        payload.workgroupsYZ[i][1] = static_cast<uint32_t>(dispatch.WaveCount[2]);
+    }
+    payload.dispatchCount = static_cast<uint32_t>(dispatchList.DispatchCount);
+    return svc_gfx->push_compute(mod_ctx, g_computeType, &payload, sizeof(payload)) == MOD_OK;
+}
+
+// After the opaque lists and before the translucent lists.
+void on_scene_after_opaque(ModContext*, const GfxStageContext* stageCtx, void*) {
+    tick_retired_targets();
+    if (!get_bool_option(g_cvarEnabled, true)) {
+        return;
+    }
+    if (stageCtx == nullptr || stageCtx->struct_size < sizeof(GfxStageContext) ||
+        stageCtx->game_view == nullptr || !scene_ready())
+    {
+        return;
+    }
+    const bool inside = indoors();
+    if (inside != g_lastIndoor || !g_loggedIndoor) {
+        g_lastIndoor = inside;
+        g_loggedIndoor = true;
+        svc_log->info(mod_ctx, inside ? "indoor stage" : "outdoor stage");
+    }
+    if (inside && get_bool_option(g_cvarIndoorDisable, true)) {
+        return;
+    }
+    float dirToLight[3];
+    float fade = 0.0f;
+    bool moon = false;
+    if (!compute_light(dirToLight, fade, moon)) {
+        return;
+    }
+    CameraInfo camera = CAMERA_INFO_INIT;
+    if (svc_camera->get_camera(mod_ctx, stageCtx->game_view, &camera) != MOD_OK) {
+        return;
+    }
+
+    GfxResolveDesc resolveDesc = GFX_RESOLVE_DESC_INIT;
+    resolveDesc.color = false;
+    resolveDesc.depth = true;
+    GfxResolvedTargets resolved = GFX_RESOLVED_TARGETS_INIT;
+    if (svc_gfx->resolve_pass(mod_ctx, &resolveDesc, &resolved) != MOD_OK ||
+        resolved.depth == nullptr || resolved.width < 64 || resolved.height < 64)
+    {
+        return;
+    }
+    const uint32_t debugView =
+        static_cast<uint32_t>(std::clamp<int64_t>(get_int_option(g_cvarDebugView, 0), 0, 2));
+    if (!push_trace(resolved, camera, dirToLight, debugView)) {
+        return;
+    }
+
+    CompositeUniforms uniforms{};
+    std::memcpy(uniforms.world_from_proj, camera.world_from_proj, sizeof(uniforms.world_from_proj));
+    std::memcpy(uniforms.camera_eye, camera.eye, sizeof(uniforms.camera_eye));
+    const float moonScale = moon
+        ? static_cast<float>(std::clamp<int64_t>(get_int_option(g_cvarMoonStrength, 50), 0, 100)) /
+              100.0f
+        : 1.0f;
+    uniforms.strength =
+        fade * moonScale *
+        static_cast<float>(std::clamp<int64_t>(get_int_option(g_cvarStrength, 50), 0, 100)) /
+        100.0f;
+    uniforms.tint[0] = uniforms.tint[1] = uniforms.tint[2] = 1.0f;
+    const float tintStrength =
+        static_cast<float>(std::clamp<int64_t>(get_int_option(g_cvarTint, 0), 0, 100)) / 100.0f;
+    uniforms.tint_strength =
+        (tintStrength > 0.0f && compute_sky_tint(uniforms.tint)) ? tintStrength : 0.0f;
+    if (get_bool_option(g_cvarDistanceFade, true)) {
+        uniforms.fade_start = static_cast<float>(
+            std::clamp<int64_t>(get_int_option(g_cvarFadeStart, 8000), 0, 200000));
+        uniforms.fade_end = static_cast<float>(
+            std::clamp<int64_t>(get_int_option(g_cvarFadeEnd, 25000), 0, 300000));
+    } else {
+        uniforms.fade_start = 1.0e12f;
+        uniforms.fade_end = 1.0e12f;
+    }
+    uniforms.debug_mode = debugView;
+
+    GfxRange uniformRange{0, 0};
+    if (svc_gfx->push_uniform(mod_ctx, &uniforms, sizeof(uniforms), &uniformRange) != MOD_OK) {
+        return;
+    }
+    const DrawPayload drawPayload{
+        resolved.depth, g_target.view, uniformRange.offset, uniformRange.size, debugView};
+    if (debugView != 0) {
+        g_pendingDebugDraw = drawPayload;
+        g_debugDrawPending = true;
+    } else {
+        svc_gfx->push_draw(mod_ctx, g_drawType, &drawPayload, sizeof(drawPayload));
+    }
+}
+
+// The last stage of the frame: push the staged debug view over the finished frame.
+void on_frame_after_hud(ModContext*, const GfxStageContext*, void*) {
+    if (!g_debugDrawPending) {
+        return;
+    }
+    g_debugDrawPending = false;
+    svc_gfx->push_draw(mod_ctx, g_drawType, &g_pendingDebugDraw, sizeof(g_pendingDebugDraw));
+}
+
+// ---- UI -----------------------------------------------------------------------------------------
+
+void add_control(UiElementHandle pane, const UiControlDesc& desc) {
+    svc_ui->pane_add_control(mod_ctx, pane, &desc, nullptr);
+}
+
+void add_toggle(UiElementHandle pane, const char* label, ConfigVarHandle cvar, const char* help) {
+    UiControlDesc control = UI_CONTROL_DESC_INIT;
+    control.kind = UI_CONTROL_TOGGLE;
+    control.label = label;
+    control.help_rml = help;
+    control.binding = UI_BINDING_CONFIG_VAR;
+    control.config_var = cvar;
+    add_control(pane, control);
+}
+
+void add_number(UiElementHandle pane, const char* label, ConfigVarHandle cvar, const char* help,
+    int64_t min, int64_t max, int64_t step, const char* suffix) {
+    UiControlDesc control = UI_CONTROL_DESC_INIT;
+    control.kind = UI_CONTROL_NUMBER;
+    control.label = label;
+    control.help_rml = help;
+    control.binding = UI_BINDING_CONFIG_VAR;
+    control.config_var = cvar;
+    control.min = min;
+    control.max = max;
+    control.step = step;
+    control.suffix = suffix;
+    add_control(pane, control);
+}
+
+void add_select(UiElementHandle pane, const char* label, ConfigVarHandle cvar, const char* help,
+    const char** options, size_t optionCount) {
+    UiControlDesc control = UI_CONTROL_DESC_INIT;
+    control.kind = UI_CONTROL_SELECT;
+    control.label = label;
+    control.help_rml = help;
+    control.binding = UI_BINDING_CONFIG_VAR;
+    control.config_var = cvar;
+    control.options = options;
+    control.option_count = optionCount;
+    add_control(pane, control);
+}
+
+ModResult build_controls_tab(
+    ModContext*, UiWindowHandle, UiElementHandle left, UiElementHandle right, void*, ModError*) {
+    svc_ui->pane_add_section(mod_ctx, left, "Effect");
+    add_toggle(left, "Enabled", g_cvarEnabled, "Enables the contact shadows.");
+    add_number(left, "Strength", g_cvarStrength,
+        "How much a fully shadowed pixel is darkened.", 0, 100, 5, "%");
+    add_number(left, "Moon Strength", g_cvarMoonStrength,
+        "Shadow strength at night, as a share of Strength.", 0, 100, 5, "%");
+    add_number(left, "Sky Tint", g_cvarTint,
+        "Tints shadows toward the sky colour so they read as skylit instead of grey.", 0, 100, 5,
+        "%");
+    add_toggle(left, "Disable Indoors", g_cvarIndoorDisable,
+        "Turns the effect off on indoor stages, where there is no sun to cast from.");
+
+    svc_ui->pane_add_section(mod_ctx, left, "Length");
+    add_number(left, "Near Length", g_cvarLength,
+        "Shadow length in pixels close to the camera (60 = the full trace). Shorter keeps "
+        "curved surfaces such as Link's cap from banding.",
+        4, 60, 1, "px");
+    add_number(left, "Far Length", g_cvarLengthFar,
+        "Shadow length in pixels far from the camera. Set equal to Near Length to disable the "
+        "ramp.",
+        4, 60, 1, "px");
+    add_number(left, "Ramp Start", g_cvarLengthRampStart,
+        "Camera distance where the length starts ramping toward Far Length.", 0, 60000, 500,
+        nullptr);
+    add_number(left, "Ramp End", g_cvarLengthRampEnd,
+        "Camera distance where Far Length is reached.", 0, 100000, 500, nullptr);
+
+    svc_ui->pane_add_section(mod_ctx, right, "Trace");
+    add_number(right, "Thickness", g_cvarThickness,
+        "Assumed occluder thickness, in hundredths of a percent of the remaining depth range. "
+        "Higher fills shadows behind thin casters; too high casts from the background.",
+        5, 500, 5, nullptr);
+    add_number(right, "Edge Threshold", g_cvarEdgeThreshold,
+        "Depth difference treated as a geometric edge, in hundredths of a percent.", 25, 1000, 25,
+        nullptr);
+    add_number(right, "Contrast", g_cvarContrast,
+        "Sharpens the transition from lit to shadowed.", 1, 8, 1, nullptr);
+    add_toggle(right, "Ignore Edge Pixels", g_cvarIgnoreEdges,
+        "Pixels on a depth edge do not cast. Reduces halos at silhouettes.");
+    add_number(right, "Receiver Bias", g_cvarBias,
+        "Lightens self-shadowing everywhere. A blunt fix; prefer a shorter Near Length.", 0, 100,
+        5, "%");
+
+    svc_ui->pane_add_section(mod_ctx, right, "Distance");
+    add_toggle(right, "Distance Fade", g_cvarDistanceFade,
+        "Fades the shadows out with camera distance so far, fogged geometry is not darkened.");
+    add_number(right, "Fade Start", g_cvarFadeStart, "Camera distance where the fade begins.", 0,
+        200000, 500, nullptr);
+    add_number(right, "Fade End", g_cvarFadeEnd, "Camera distance where shadows are gone.", 0,
+        300000, 500, nullptr);
+
+    svc_ui->pane_add_section(mod_ctx, right, "Debug");
+    static const char* kDebugOptions[] = {"Off", "Shadow Mask", "Edge Mask"};
+    add_select(right, "Debug View", g_cvarDebugView,
+        "Shows the traced visibility (white = lit) or the edge-detect mask instead of the scene.",
+        kDebugOptions, 3);
+    return MOD_OK;
+}
+
+void on_controls_window_closed(ModContext*, UiWindowHandle, void*) {
+    g_controlsWindow = 0;
+}
+
+void on_open_controls(ModContext*, void*) {
+    if (g_controlsWindow != 0) {
+        return;
+    }
+    UiTabDesc tabs[1] = {UI_TAB_DESC_INIT};
+    tabs[0].title = "Controls";
+    tabs[0].build = build_controls_tab;
+    UiWindowDesc desc = UI_WINDOW_DESC_INIT;
+    desc.tabs = tabs;
+    desc.tab_count = 1;
+    desc.on_closed = on_controls_window_closed;
+    if (svc_ui->window_push(mod_ctx, &desc, &g_controlsWindow) != MOD_OK) {
+        svc_log->error(mod_ctx, "failed to open Contact Shadows controls window");
+    }
+}
+
+ModResult build_panel(ModContext*, UiElementHandle panel, void*, ModError*) {
+    UiControlDesc control = UI_CONTROL_DESC_INIT;
+    control.kind = UI_CONTROL_TOGGLE;
+    control.label = "Enabled";
+    control.binding = UI_BINDING_CONFIG_VAR;
+    control.config_var = g_cvarEnabled;
+    add_control(panel, control);
+
+    control = UI_CONTROL_DESC_INIT;
+    control.kind = UI_CONTROL_BUTTON;
+    control.label = "Open Controls";
+    control.on_pressed = on_open_controls;
+    add_control(panel, control);
+    return MOD_OK;
+}
+
+ModResult register_bool_option(
+    const char* name, bool defaultValue, ConfigVarHandle& outHandle, ModError* error) {
+    ConfigVarDesc cvarDesc = CONFIG_VAR_DESC_INIT;
+    cvarDesc.name = name;
+    cvarDesc.type = CONFIG_VAR_BOOL;
+    cvarDesc.default_bool = defaultValue;
+    if (svc_config->register_var(mod_ctx, &cvarDesc, &outHandle) != MOD_OK) {
+        return mods::set_error(error, MOD_ERROR, "failed to register Contact Shadows option");
+    }
+    return MOD_OK;
+}
+
+ModResult register_int_option(
+    const char* name, int64_t defaultValue, ConfigVarHandle& outHandle, ModError* error) {
+    ConfigVarDesc cvarDesc = CONFIG_VAR_DESC_INIT;
+    cvarDesc.name = name;
+    cvarDesc.type = CONFIG_VAR_INT;
+    cvarDesc.default_int = defaultValue;
+    if (svc_config->register_var(mod_ctx, &cvarDesc, &outHandle) != MOD_OK) {
+        return mods::set_error(error, MOD_ERROR, "failed to register Contact Shadows option");
+    }
+    return MOD_OK;
+}
+
+}  // namespace
+
+extern "C" {
+
+MOD_EXPORT ModResult mod_initialize(ModError* error) {
+    ModResult result = svc_resource->load(mod_ctx, "bend_sss.wgsl", &g_sssSource);
+    if (result == MOD_OK) {
+        result = svc_resource->load(mod_ctx, "composite.wgsl", &g_compositeSource);
+    }
+    if (result != MOD_OK) {
+        return mods::set_error(error, result, "failed to load Contact Shadows shaders");
+    }
+
+    const struct {
+        const char* name;
+        bool defaultValue;
+        ConfigVarHandle* handle;
+    } boolOptions[] = {
+        {"effectEnabled", true, &g_cvarEnabled},
+        {"ignoreEdges", false, &g_cvarIgnoreEdges},
+        {"distanceFade", true, &g_cvarDistanceFade},
+        {"indoorDisable", true, &g_cvarIndoorDisable},
+    };
+    for (const auto& opt : boolOptions) {
+        result = register_bool_option(opt.name, opt.defaultValue, *opt.handle, error);
+        if (result != MOD_OK) {
+            return result;
+        }
+    }
+    const struct {
+        const char* name;
+        int64_t defaultValue;
+        ConfigVarHandle* handle;
+    } intOptions[] = {
+        {"strength", 50, &g_cvarStrength},
+        {"moonStrength", 50, &g_cvarMoonStrength},
+        {"length", 20, &g_cvarLength},
+        {"lengthFar", 40, &g_cvarLengthFar},
+        {"lengthRampStart", 3000, &g_cvarLengthRampStart},
+        {"lengthRampEnd", 12000, &g_cvarLengthRampEnd},
+        {"thickness", 50, &g_cvarThickness},
+        {"edgeThreshold", 200, &g_cvarEdgeThreshold},
+        {"contrast", 4, &g_cvarContrast},
+        {"bias", 0, &g_cvarBias},
+        {"fadeStart", 8000, &g_cvarFadeStart},
+        {"fadeEnd", 25000, &g_cvarFadeEnd},
+        {"skyTint", 0, &g_cvarTint},
+        {"debugMode", 0, &g_cvarDebugView},
+    };
+    for (const auto& opt : intOptions) {
+        result = register_int_option(opt.name, opt.defaultValue, *opt.handle, error);
+        if (result != MOD_OK) {
+            return result;
+        }
+    }
+
+    if (svc_gfx->get_device_info(mod_ctx, &g_deviceInfo) != MOD_OK) {
+        return mods::set_error(error, MOD_ERROR, "failed to query device info");
+    }
+    if (!build_sss_pipeline()) {
+        return mods::set_error(error, MOD_ERROR, "failed to create Contact Shadows trace pipeline");
+    }
+    // The composite pipelines are built lazily; see ensure_composite_pipelines.
+
+    GfxComputeTypeDesc computeDesc = GFX_COMPUTE_TYPE_DESC_INIT;
+    computeDesc.label = "contact shadows trace";
+    computeDesc.callback = on_compute;
+    if (svc_gfx->register_compute_type(mod_ctx, &computeDesc, &g_computeType) != MOD_OK) {
+        return mods::set_error(error, MOD_ERROR, "failed to register compute type");
+    }
+    GfxDrawTypeDesc drawDesc = GFX_DRAW_TYPE_DESC_INIT;
+    drawDesc.label = "contact shadows composite";
+    drawDesc.draw = on_draw;
+    if (svc_gfx->register_draw_type(mod_ctx, &drawDesc, &g_drawType) != MOD_OK) {
+        return mods::set_error(error, MOD_ERROR, "failed to register draw type");
+    }
+    GfxStageHookDesc stageDesc = GFX_STAGE_HOOK_DESC_INIT;
+    stageDesc.callback = on_scene_after_opaque;
+    if (svc_gfx->register_stage_hook(
+            mod_ctx, GFX_STAGE_SCENE_AFTER_OPAQUE, &stageDesc, &g_afterOpaqueHook) != MOD_OK)
+    {
+        return mods::set_error(error, MOD_ERROR, "failed to register stage hook");
+    }
+    stageDesc.callback = on_frame_after_hud;
+    if (svc_gfx->register_stage_hook(
+            mod_ctx, GFX_STAGE_FRAME_AFTER_HUD, &stageDesc, &g_afterHudHook) != MOD_OK)
+    {
+        return mods::set_error(error, MOD_ERROR, "failed to register stage hook");
+    }
+
+    UiModsPanelDesc panelDesc = UI_MODS_PANEL_DESC_INIT;
+    panelDesc.build = build_panel;
+    svc_ui->register_mods_panel(mod_ctx, &panelDesc);
+
+    svc_log->info(mod_ctx, "contact shadows ready");
+    return MOD_OK;
+}
+
+MOD_EXPORT ModResult mod_update(ModError*) { return MOD_OK; }
+
+MOD_EXPORT ModResult mod_shutdown(ModError*) {
+    svc_resource->free(mod_ctx, &g_sssSource);
+    svc_resource->free(mod_ctx, &g_compositeSource);
+    release_target(g_target);
+    for (auto& retired : g_retiredTargets) {
+        release_target(retired.target);
+    }
+    g_retiredTargets.clear();
+    if (g_sssPipeline != nullptr) {
+        wgpuComputePipelineRelease(g_sssPipeline);
+        g_sssPipeline = nullptr;
+    }
+    if (g_sssLayout != nullptr) {
+        wgpuBindGroupLayoutRelease(g_sssLayout);
+        g_sssLayout = nullptr;
+    }
+    release_composite_pipelines();
+    g_cvarEnabled = g_cvarStrength = g_cvarMoonStrength = 0;
+    g_cvarLength = g_cvarLengthFar = g_cvarLengthRampStart = g_cvarLengthRampEnd = 0;
+    g_cvarThickness = g_cvarEdgeThreshold = g_cvarContrast = g_cvarIgnoreEdges = g_cvarBias = 0;
+    g_cvarDistanceFade = g_cvarFadeStart = g_cvarFadeEnd = g_cvarTint = 0;
+    g_cvarIndoorDisable = g_cvarDebugView = 0;
+    g_computeType = 0;
+    g_drawType = 0;
+    g_afterOpaqueHook = g_afterHudHook = 0;
+    g_controlsWindow = 0;
+    g_debugDrawPending = false;
+    g_loggedIndoor = false;
+    g_lastIndoor = false;
+    return MOD_OK;
+}
+}
