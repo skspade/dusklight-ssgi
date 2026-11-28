@@ -298,8 +298,6 @@ class Chain:
                     ]
                 )
             ),
-            WIDTH,
-            HEIGHT,
         )
         comp.end()
         enc.copy_texture_to_texture(
@@ -405,7 +403,7 @@ def check_mixed_history(device):
     comp = enc.begin_compute_pass()
     comp.set_pipeline(pipeline)
     comp.set_bind_group(0, group)
-    comp.dispatch_workgroups(WIDTH // 8, HEIGHT // 8)
+    comp.dispatch_workgroups(W // 8, H // 8)
     comp.end()
     device.queue.submit([enc.finish()])
     # An uncovered pixel blends the correct red tap with fresh neutral GI at 50% coverage.

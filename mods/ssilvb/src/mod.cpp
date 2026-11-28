@@ -783,8 +783,6 @@ void on_compute(
     const TargetViews& views = *data.views;
     const uint32_t width = data.chainSize >> 16;
     const uint32_t height = data.chainSize & 0xFFFFu;
-    const uint32_t fullWidth = data.fullSize >> 16;
-    const uint32_t fullHeight = data.fullSize & 0xFFFFu;
     const uint32_t writeIdx = data.history_write & 1u;
     const uint32_t readIdx = 1u - writeIdx;
 
@@ -988,12 +986,12 @@ void on_compute(
     }
     stageBoundary(capture::StageDenoise);
     if (temporalGroup != nullptr) {
-        // The temporal pass runs at full render resolution (it reconstructs the half-res estimate
-        // into the full-res history).
+        // The temporal pass writes the full-res history but dispatches at the chain size: in half
+        // res each invocation resolves one 2x2 full-res quad.
         wgpuComputePassEncoderSetPipeline(pass, g_temporalPipeline);
         wgpuComputePassEncoderSetBindGroup(pass, 0, temporalGroup, 0, nullptr);
         wgpuComputePassEncoderDispatchWorkgroups(
-            pass, div_ceil(fullWidth, 8), div_ceil(fullHeight, 8), 1);
+            pass, div_ceil(width, 8), div_ceil(height, 8), 1);
     }
     wgpuComputePassEncoderEnd(pass);
     wgpuComputePassEncoderRelease(pass);
