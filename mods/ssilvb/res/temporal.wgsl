@@ -203,29 +203,35 @@ fn temporal_accumulate(@builtin(global_invocation_id) global_id: vec3<u32>) {
     // the jittered pixel, in half-res upsampling). Uncovered pixels carry history forward and only
     // fall back to the spatial upscale when there is no valid history to keep.
     let covered = !taau || ((p.x & 1i) == jit.x && (p.y & 1i) == jit.y);
-    var cur: vec4f;
+    // Work only what each pixel uses. A covered pixel holds a fresh sample, and only covered
+    // pixels clamp history against the neighborhood statistics. An uncovered pixel keeps its
+    // history and needs the depth-aware spatial fill only when that fill is blended in (no valid
+    // history, or a nonzero blend from camera motion or disocclusion). Outputs are identical to
+    // computing everything for every pixel; it skips 9 loads, and 8 more on a still camera, on
+    // three of every four full-resolution pixels in half-res mode.
+    var cur = vec4f(0.0);
+    var nmean = vec4f(0.0);
+    var nsigma = vec4f(0.0);
     if covered {
         cur = load_gi(hc);
-    } else {
-        cur = upscale_gi(uv, rd);
-    }
-
-    // Local per-channel statistics from the chain-res neighborhood size the clamp band (applied
-    // only to covered pixels, where `cur` is a real sample; clamping an uncovered pixel against
-    // the coarse half-res distribution would erase the very detail the upsampler reconstructs).
-    var msum = vec4f(0.0);
-    var m2 = vec4f(0.0);
-    for (var dy = -1; dy <= 1; dy += 1) {
-        for (var dx = -1; dx <= 1; dx += 1) {
-            let s = load_gi(hc + vec2<i32>(dx, dy));
-            msum += s;
-            m2 += s * s;
+        // Local per-channel statistics from the chain-res neighborhood size the clamp band.
+        // Clamping an uncovered pixel against the coarse half-res distribution would erase the
+        // very detail the upsampler reconstructs, so they are not computed there.
+        var msum = vec4f(0.0);
+        var m2 = vec4f(0.0);
+        for (var dy = -1; dy <= 1; dy += 1) {
+            for (var dx = -1; dx <= 1; dx += 1) {
+                let s = load_gi(hc + vec2<i32>(dx, dy));
+                msum += s;
+                m2 += s * s;
+            }
         }
+        nmean = msum / 9.0;
+        nsigma = max(sqrt(max(m2 / 9.0 - nmean * nmean, vec4f(0.0))), vec4f(0.015));
     }
-    let nmean = msum / 9.0;
-    let nsigma = max(sqrt(max(m2 / 9.0 - nmean * nmean, vec4f(0.0))), vec4f(0.015));
 
-    var out_value = cur;
+    var history_used = false;
+    var out_value = vec4f(0.0);
     if (uniforms.flags & 2u) != 0u {
         let clip_prev = uniforms.reproject * vec4f(view_pos, 1.0);
         if clip_prev.w > 1.0e-4 {
@@ -237,27 +243,34 @@ fn temporal_accumulate(@builtin(global_invocation_id) global_id: vec3<u32>) {
                 let hist = history.color;
                 let depth_reject = 1.0 - history.coverage;
                 rejected = history.coverage < 0.5;
+                history_used = true;
 
                 // Covered pixels accumulate the fresh sample (clamp + content-reject guard against
                 // ghosting); uncovered pixels keep history unless camera motion / disocclusion
                 // forces them toward the spatial fill.
-                let hist_used = select(hist,
-                    clamp(hist, nmean - uniforms.temporal_clamp_k * nsigma,
-                        nmean + uniforms.temporal_clamp_k * nsigma),
-                    covered);
-                let base_alpha = select(0.0, uniforms.temporal_alpha, covered);
-                let dv = abs(hist - cur);
-                let mismatch = max(max(dv.r, dv.g), max(dv.b, dv.a));
-                let content_motion = select(0.0,
-                    smoothstep(0.12 * uniforms.content_thresh, 0.35 * uniforms.content_thresh,
-                        mismatch),
-                    covered);
-                let a = clamp(max(max(base_alpha, depth_reject),
-                                  max(motion_px * uniforms.velocity_scale, content_motion)),
-                    0.0, 1.0);
-                out_value = mix(hist_used, cur, a);
+                if covered {
+                    let hist_used = clamp(hist, nmean - uniforms.temporal_clamp_k * nsigma,
+                        nmean + uniforms.temporal_clamp_k * nsigma);
+                    let dv = abs(hist - cur);
+                    let mismatch = max(max(dv.r, dv.g), max(dv.b, dv.a));
+                    let content_motion = smoothstep(
+                        0.12 * uniforms.content_thresh, 0.35 * uniforms.content_thresh, mismatch);
+                    let a = clamp(max(max(uniforms.temporal_alpha, depth_reject),
+                                      max(motion_px * uniforms.velocity_scale, content_motion)),
+                        0.0, 1.0);
+                    out_value = mix(hist_used, cur, a);
+                } else {
+                    let a = clamp(max(depth_reject, motion_px * uniforms.velocity_scale), 0.0, 1.0);
+                    out_value = hist;
+                    if a > 0.0 {
+                        out_value = mix(hist, upscale_gi(uv, rd), a);
+                    }
+                }
             }
         }
+    }
+    if !history_used {
+        out_value = select(upscale_gi(uv, rd), cur, covered);
     }
     let stored = clamp(out_value, vec4f(0.0), vec4f(4.0, 4.0, 4.0, 1.0));
     textureStore(history_color_out, p, stored);
