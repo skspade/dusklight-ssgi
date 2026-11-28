@@ -1,6 +1,6 @@
 # Contact Shadows
 
-Mod id `dev.automata.contact_shadows`, version 0.1.0. **Experimental.** Built so far only on the
+Mod id `dev.automata.contact_shadows`, version 0.2.0. **Experimental.** Built so far only on the
 `contact-shadows` branch and tested only on the SteamOS capture setup (v2.0.3, Vulkan, RX 9070 XT).
 
 ## What it does
@@ -37,13 +37,20 @@ rock), not a full fence shadow across a path.
 2. **Light direction.** The direction comes from `dScnKy_env_light_c::setSunpos`'s own formula,
    evaluated on `g_env_light.daytime`. When the sun is below the horizon, it uses the moon
    (daytime + 180). Strength fades out below about 11° of elevation.
-3. **Resolve.** It resolves depth only. It requests no normals.
+3. **Resolve.** It resolves depth, plus the authored normal snapshot when **Sunlit Surfaces Only**
+   is on.
 4. **Trace.** Up to 8 Bend dispatches write an R32Float visibility texture (1 = lit).
 5. **Composite.** A multiply draw goes into the scene pass:
-   `1 - strength * (1 - visibility) * distance_fade`, optionally tinted toward the sky colour.
+   `1 - strength * (1 - visibility) * distance_fade * facing`, optionally tinted toward the sky
+   colour. `facing` is `smoothstep(0, band, n·l)` on the authored view-space normal, so only
+   surfaces turned toward the light are shadowed. A surface facing away is already in attached
+   shadow, which the baked lighting covers. The first build had no such gate: in a backlit Ordon
+   Village view it darkened every camera-facing wall, trunk and Link's back across the whole face.
+   Without normals (the latch's first frame, MSAA on, compatibility renderers), `facing` is 1.
    Its pipelines are built lazily and rebuilt on `layout.key`.
 
-Debug views (**Shadow Mask**, **Edge Mask**) draw at `GFX_STAGE_FRAME_AFTER_HUD` instead of the
+Debug views (**Shadow Mask**: the applied darkening; **Edge Mask**; **Raw Trace**: visibility
+before the facing and distance fades) draw at `GFX_STAGE_FRAME_AFTER_HUD` instead of the
 composite.
 
 ## Options
@@ -55,6 +62,9 @@ composite.
 | `moonStrength` | 50 % | share of `strength` at night |
 | `skyTint` | 0 % | tints shadows toward `vrbox_sky_col` (peak-normalized, never brightens) |
 | `indoorDisable` | on | indoor stages have no sun |
+| `facingOnly` | on | shadow only light-facing surfaces (needs the normal snapshot) |
+| `terminatorSoftness` | 20 % | n·l band, 0–100 % → 0.02–0.5 |
+| `lightLog` | off | log the light direction every 600 frames; it is always logged on a sun/moon switch |
 | `length` / `lengthFar` | 20 / 40 px | near and far trace length; ramps over `lengthRampStart`–`lengthRampEnd` (3000–12000) |
 | `thickness` | 50 | occluder thickness, 1/10000 of the remaining depth range |
 | `edgeThreshold` | 200 | depth edge detection, same units |
@@ -62,7 +72,7 @@ composite.
 | `ignoreEdges` | off | |
 | `bias` | 0 % | receiver bias; blunt |
 | `distanceFade`, `fadeStart`, `fadeEnd` | on, 8000, 25000 | world units from the camera |
-| `debugMode` | 0 | 1 = Shadow Mask, 2 = Edge Mask |
+| `debugMode` | 0 | 1 = Shadow Mask, 2 = Edge Mask, 3 = Raw Trace |
 
 These defaults came with the Realtime Sun Shadows port, except Strength. They have not been tuned
 on their own yet.

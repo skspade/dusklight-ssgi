@@ -24,6 +24,7 @@
 #include "mods/svc/config.h"
 #include "mods/svc/gfx.h"
 
+#include "gfx_normal_compat.h"
 #include "gfx_scene_pass.h"
 #include "mods/svc/log.h"
 #include "mods/svc/resource.h"
@@ -66,6 +67,9 @@ ConfigVarHandle g_cvarFadeStart = 0;
 ConfigVarHandle g_cvarFadeEnd = 0;
 ConfigVarHandle g_cvarTint = 0;
 ConfigVarHandle g_cvarIndoorDisable = 0;
+ConfigVarHandle g_cvarFacingOnly = 0;
+ConfigVarHandle g_cvarTerminator = 0;
+ConfigVarHandle g_cvarLightLog = 0;
 ConfigVarHandle g_cvarDebugView = 0;
 
 GfxComputeTypeHandle g_computeType = 0;
@@ -106,6 +110,8 @@ std::vector<RetiredTarget> g_retiredTargets;
 
 bool g_loggedIndoor = false;
 bool g_lastIndoor = false;
+uint64_t g_frameCount = 0;
+int g_lastLightKind = -1;  // -1 = none logged yet, 0 = sun, 1 = moon
 
 // Mirror of the WGSL SssUniforms struct (keep in sync with res/bend_sss.wgsl). One slot is pushed
 // per Bend dispatch: the light coordinate and tuning are shared, the wave offset is per dispatch.
@@ -136,12 +142,14 @@ struct CompositeUniforms {
     float strength;
     float tint[3];
     float tint_strength;
+    float light_view[3];  // direction toward the light in view space (the authored normals' space)
+    float facing_band;
     float fade_start;
     float fade_end;
     uint32_t debug_mode;
-    uint32_t pad;
+    uint32_t has_normals;
 };
-static_assert(sizeof(CompositeUniforms) == 112);
+static_assert(sizeof(CompositeUniforms) == 128);
 static_assert(sizeof(CompositeUniforms) % 16 == 0);
 
 struct ComputePayload {
@@ -158,6 +166,7 @@ static_assert(std::is_trivially_copyable_v<ComputePayload>);
 struct DrawPayload {
     WGPUTextureView sceneDepth;    // frame-pooled
     WGPUTextureView screenShadow;  // mod-owned visibility target
+    WGPUTextureView sceneNormal;   // frame-pooled normal snapshot, or the depth view as a stand-in
     uint32_t uniform_offset;
     uint32_t uniform_size;
     uint32_t debug_view;
@@ -547,11 +556,13 @@ void on_draw(
     WGPURenderPipeline pipeline =
         data.debug_view != 0 ? g_compositeDebugPipeline : g_compositePipeline;
     WGPUBindGroupLayout layout = data.debug_view != 0 ? g_compositeDebugLayout : g_compositeLayout;
-    if (data.sceneDepth == nullptr || data.screenShadow == nullptr || pipeline == nullptr) {
+    if (data.sceneDepth == nullptr || data.screenShadow == nullptr || data.sceneNormal == nullptr ||
+        pipeline == nullptr)
+    {
         return;
     }
-    WGPUBindGroupEntry entries[3] = {
-        WGPU_BIND_GROUP_ENTRY_INIT, WGPU_BIND_GROUP_ENTRY_INIT, WGPU_BIND_GROUP_ENTRY_INIT};
+    WGPUBindGroupEntry entries[4] = {WGPU_BIND_GROUP_ENTRY_INIT, WGPU_BIND_GROUP_ENTRY_INIT,
+        WGPU_BIND_GROUP_ENTRY_INIT, WGPU_BIND_GROUP_ENTRY_INIT};
     entries[0].binding = 0;
     entries[0].textureView = data.sceneDepth;
     entries[1].binding = 1;
@@ -560,9 +571,11 @@ void on_draw(
     entries[2].buffer = ctx->uniform_buffer;
     entries[2].offset = data.uniform_offset;
     entries[2].size = data.uniform_size;
+    entries[3].binding = 3;
+    entries[3].textureView = data.sceneNormal;
     WGPUBindGroupDescriptor bindGroupDesc = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
     bindGroupDesc.layout = layout;
-    bindGroupDesc.entryCount = 3;
+    bindGroupDesc.entryCount = 4;
     bindGroupDesc.entries = entries;
     WGPUBindGroup bindGroup = wgpuDeviceCreateBindGroup(ctx->device, &bindGroupDesc);
     if (bindGroup == nullptr) {
@@ -687,17 +700,23 @@ void on_scene_after_opaque(ModContext*, const GfxStageContext* stageCtx, void*) 
         return;
     }
 
+    // Normals gate the shadow to light-facing surfaces. The snapshot latches (the first request
+    // returns null and enables it from the next frame), and it is absent with MSAA on or on the
+    // compatibility renderers; until it arrives every surface is treated as facing the light.
+    const bool facingOnly = get_bool_option(g_cvarFacingOnly, true);
     GfxResolveDesc resolveDesc = GFX_RESOLVE_DESC_INIT;
     resolveDesc.color = false;
     resolveDesc.depth = true;
+    gfx_compat::request_normal(resolveDesc, facingOnly);
     GfxResolvedTargets resolved = GFX_RESOLVED_TARGETS_INIT;
     if (svc_gfx->resolve_pass(mod_ctx, &resolveDesc, &resolved) != MOD_OK ||
         resolved.depth == nullptr || resolved.width < 64 || resolved.height < 64)
     {
         return;
     }
+    const WGPUTextureView sceneNormal = facingOnly ? gfx_compat::resolved_normal(resolved) : nullptr;
     const uint32_t debugView =
-        static_cast<uint32_t>(std::clamp<int64_t>(get_int_option(g_cvarDebugView, 0), 0, 2));
+        static_cast<uint32_t>(std::clamp<int64_t>(get_int_option(g_cvarDebugView, 0), 0, 3));
     if (!push_trace(resolved, camera, dirToLight, debugView)) {
         return;
     }
@@ -727,14 +746,46 @@ void on_scene_after_opaque(ModContext*, const GfxStageContext* stageCtx, void*) 
         uniforms.fade_start = 1.0e12f;
         uniforms.fade_end = 1.0e12f;
     }
+    // Direction toward the light in view space: view_from_world x (dir, 0), column-major.
+    for (int r = 0; r < 3; ++r) {
+        uniforms.light_view[r] = camera.view_from_world[0 * 4 + r] * dirToLight[0] +
+                                 camera.view_from_world[1 * 4 + r] * dirToLight[1] +
+                                 camera.view_from_world[2 * 4 + r] * dirToLight[2];
+    }
+    // Terminator Softness 0-100 -> an n.l band of 0.02-0.5.
+    uniforms.facing_band = std::max(0.02f,
+        static_cast<float>(std::clamp<int64_t>(get_int_option(g_cvarTerminator, 20), 0, 100)) /
+            200.0f);
+    uniforms.has_normals = sceneNormal != nullptr ? 1u : 0u;
     uniforms.debug_mode = debugView;
+
+    // Diagnostic: where the light is, so a wrong direction can be told from a tuning problem.
+    // Logged when the sun/moon switches and, with Light Log on, every 600 frames.
+    ++g_frameCount;
+    const int lightKind = moon ? 1 : 0;
+    if (lightKind != g_lastLightKind ||
+        (get_bool_option(g_cvarLightLog, false) && g_frameCount % 600 == 0))
+    {
+        g_lastLightKind = lightKind;
+        char msg[256];
+        std::snprintf(msg, sizeof(msg),
+            "%s: daytime %.1f, toward light world (%.2f, %.2f, %.2f) view (%.2f, %.2f, %.2f), "
+            "fade %.2f, normals %s",
+            moon ? "moon" : "sun", static_cast<double>(dKy_getEnvlight()->daytime),
+            static_cast<double>(dirToLight[0]), static_cast<double>(dirToLight[1]),
+            static_cast<double>(dirToLight[2]), static_cast<double>(uniforms.light_view[0]),
+            static_cast<double>(uniforms.light_view[1]), static_cast<double>(uniforms.light_view[2]),
+            static_cast<double>(fade), sceneNormal != nullptr ? "yes" : "no");
+        svc_log->info(mod_ctx, msg);
+    }
 
     GfxRange uniformRange{0, 0};
     if (svc_gfx->push_uniform(mod_ctx, &uniforms, sizeof(uniforms), &uniformRange) != MOD_OK) {
         return;
     }
-    const DrawPayload drawPayload{
-        resolved.depth, g_target.view, uniformRange.offset, uniformRange.size, debugView};
+    const DrawPayload drawPayload{resolved.depth, g_target.view,
+        sceneNormal != nullptr ? sceneNormal : resolved.depth, uniformRange.offset,
+        uniformRange.size, debugView};
     if (debugView != 0) {
         g_pendingDebugDraw = drawPayload;
         g_debugDrawPending = true;
@@ -809,6 +860,11 @@ ModResult build_controls_tab(
         "%");
     add_toggle(left, "Disable Indoors", g_cvarIndoorDisable,
         "Turns the effect off on indoor stages, where there is no sun to cast from.");
+    add_toggle(left, "Sunlit Surfaces Only", g_cvarFacingOnly,
+        "Shadows only surfaces that face the sun. Surfaces facing away are already shaded by the "
+        "game's lighting; without this they darken across their whole face.");
+    add_number(left, "Terminator Softness", g_cvarTerminator,
+        "How gradually shadowing fades in as a surface turns toward the sun.", 0, 100, 5, "%");
 
     svc_ui->pane_add_section(mod_ctx, left, "Length");
     add_number(left, "Near Length", g_cvarLength,
@@ -850,10 +906,13 @@ ModResult build_controls_tab(
         300000, 500, nullptr);
 
     svc_ui->pane_add_section(mod_ctx, right, "Debug");
-    static const char* kDebugOptions[] = {"Off", "Shadow Mask", "Edge Mask"};
+    static const char* kDebugOptions[] = {"Off", "Shadow Mask", "Edge Mask", "Raw Trace"};
     add_select(right, "Debug View", g_cvarDebugView,
-        "Shows the traced visibility (white = lit) or the edge-detect mask instead of the scene.",
-        kDebugOptions, 3);
+        "Shadow Mask: the darkening actually applied (white = none). Edge Mask: the trace's edge "
+        "detection. Raw Trace: the traced visibility before the sunlit-surface and distance fades.",
+        kDebugOptions, 4);
+    add_toggle(right, "Light Log", g_cvarLightLog,
+        "Writes the sun or moon direction to the log every 600 frames.");
     return MOD_OK;
 }
 
@@ -939,6 +998,8 @@ MOD_EXPORT ModResult mod_initialize(ModError* error) {
         {"ignoreEdges", false, &g_cvarIgnoreEdges},
         {"distanceFade", true, &g_cvarDistanceFade},
         {"indoorDisable", true, &g_cvarIndoorDisable},
+        {"facingOnly", true, &g_cvarFacingOnly},
+        {"lightLog", false, &g_cvarLightLog},
     };
     for (const auto& opt : boolOptions) {
         result = register_bool_option(opt.name, opt.defaultValue, *opt.handle, error);
@@ -964,6 +1025,7 @@ MOD_EXPORT ModResult mod_initialize(ModError* error) {
         {"fadeStart", 8000, &g_cvarFadeStart},
         {"fadeEnd", 25000, &g_cvarFadeEnd},
         {"skyTint", 0, &g_cvarTint},
+        {"terminatorSoftness", 20, &g_cvarTerminator},
         {"debugMode", 0, &g_cvarDebugView},
     };
     for (const auto& opt : intOptions) {
@@ -1039,6 +1101,7 @@ MOD_EXPORT ModResult mod_shutdown(ModError*) {
     g_cvarThickness = g_cvarEdgeThreshold = g_cvarContrast = g_cvarIgnoreEdges = g_cvarBias = 0;
     g_cvarDistanceFade = g_cvarFadeStart = g_cvarFadeEnd = g_cvarTint = 0;
     g_cvarIndoorDisable = g_cvarDebugView = 0;
+    g_cvarFacingOnly = g_cvarTerminator = g_cvarLightLog = 0;
     g_computeType = 0;
     g_drawType = 0;
     g_afterOpaqueHook = g_afterHudHook = 0;
@@ -1046,6 +1109,8 @@ MOD_EXPORT ModResult mod_shutdown(ModError*) {
     g_debugDrawPending = false;
     g_loggedIndoor = false;
     g_lastIndoor = false;
+    g_frameCount = 0;
+    g_lastLightKind = -1;
     return MOD_OK;
 }
 }
