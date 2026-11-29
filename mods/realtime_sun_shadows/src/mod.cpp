@@ -102,7 +102,8 @@ ConfigVarHandle g_cvarDebugView = 0;
 ConfigVarHandle g_cvarSlopeBias = 0;
 ConfigVarHandle g_cvarRpdb = 0;
 ConfigVarHandle g_cvarAttachedShadows = 0;
-ConfigVarHandle g_cvarSmoothTerminator = 0;
+ConfigVarHandle g_cvarCurvedSurfaces = 0;
+ConfigVarHandle g_cvarCurvedPush = 0;
 ConfigVarHandle g_cvarTerminatorSoftness = 0;
 ConfigVarHandle g_cvarNormalOffset = 0;
 ConfigVarHandle g_cvarSssThickness = 0;
@@ -412,8 +413,8 @@ struct ShadowUniforms {
     float shadow_tint_strength;  // 0 = neutral gray shadow (original), 1 = full sky tint
     float terminator_band;     // half-width (in n.L) of the light/shadow transition ramp
     float attached_shadows;    // 1 = also shadow surfaces facing away from the sun (n.L term)
-    float smooth_terminator;   // 1 = drop the map's self-shadow on facets turned from the light
-    float _pad4;
+    float curved_smoothing;    // 1 = Smooth Curved Surfaces (low-poly faces, limbs)
+    float curved_push;         // world units the map ignores occluders over, on curved surfaces
     float world_from_view[16];  // rotates the view-space authored normal into world space
 };
 static_assert(sizeof(ShadowUniforms) == 592);
@@ -532,7 +533,7 @@ bool get_bool_option(ConfigVarHandle handle, bool fallback) {
 }
 
 int64_t get_debug_mode() {
-    return std::clamp<int64_t>(get_int_option(g_cvarDebugView, 0), 0, 16);
+    return std::clamp<int64_t>(get_int_option(g_cvarDebugView, 0), 0, 17);
 }
 
 bool matrix_ready(const Mtx m) {
@@ -2580,12 +2581,13 @@ void composite_map_pass(int64_t debugMode) {
     // the half-width of the light/shadow transition, in n.L units: 0 -> ~hard boundary (clamped to
     // 0.02 in-shader), 100 -> 0.5 (very soft). Drives the slope-bias gate too.
     uniforms.attached_shadows = get_bool_option(g_cvarAttachedShadows, true) ? 1.0f : 0.0f;
-    // Smooth Terminator: on low-poly curved geometry (faces, necks) the map shadows each triangle
-    // that geometrically faces away from the light, even where the smooth shading normal still
-    // faces it, so the lit side of the terminator breaks into triangles. Where the face normal is
-    // turned away, the map's verdict is the tessellation shadowing itself; the attached n.L term
-    // (smooth) decides there instead. Only acts together with Attached Shadows.
-    uniforms.smooth_terminator = get_bool_option(g_cvarSmoothTerminator, true) ? 1.0f : 0.0f;
+    // Smooth Curved Surfaces: on tightly curved low-poly surfaces (faces, necks, limbs) the map
+    // ignores occluders within Curved Surface Reach along the light, and the terminator widens, so
+    // the triangles stop showing in close-ups (shadow.wgsl curvature_mask,
+    // docs/research/face-faceting.md).
+    uniforms.curved_smoothing = get_bool_option(g_cvarCurvedSurfaces, true) ? 1.0f : 0.0f;
+    uniforms.curved_push =
+        static_cast<float>(std::clamp<int64_t>(get_int_option(g_cvarCurvedPush, 60), 0, 200));
     uniforms.terminator_band =
         static_cast<float>(std::clamp<int64_t>(get_int_option(g_cvarTerminatorSoftness, 20), 0, 100)) /
         100.0f * 0.5f;
@@ -2845,12 +2847,18 @@ ModResult build_controls_tab(
         "detail (a nose, protruding tunic/boot facets when back-lit) reads as fully lit and leaks "
         "through. This fills that in. Already-shadowed pixels never get darker - only the leaks are "
         "corrected.");
-    add_toggle(left, "Smooth Terminator", g_cvarSmoothTerminator,
-        "Stops faces, necks and other low-poly curved surfaces from breaking into separately "
-        "shaded triangles where the sun grazes them. Each triangle turned away from the sun used to "
-        "shadow itself in the shadow map, even where the surface's smooth shading still faces the "
-        "sun. With this on, the smooth light-to-shadow boundary of Attached Shadows decides there "
-        "instead. Needs Attached Shadows.");
+    add_toggle(left, "Smooth Curved Surfaces", g_cvarCurvedSurfaces,
+        "Stops faces, necks and arms from breaking into separately shaded triangles in close-ups "
+        "and cutscenes. Characters are built from few, large triangles; the shadow map sees each "
+        "one, so they shadowed themselves triangle by triangle, and the light-to-shadow line ran "
+        "in straight edges across them. On tightly curved surfaces this ignores the surface's own "
+        "shadow and softens the light-to-shadow boundary. Shadows cast from farther away "
+        "(buildings, trees, other characters) still land on them.");
+    add_number(left, "Curved Surface Reach", g_cvarCurvedPush, 0, 200, 10, nullptr,
+        "With Smooth Curved Surfaces on: how far (world units) along the sun a curved surface "
+        "ignores occluders. Covers a character's own head and body, so a hat brim or an arm no "
+        "longer shadows the face or torso. Lower keeps more of that self-shadowing; too low brings "
+        "the triangles back.");
     add_number(left, "Terminator Softness", g_cvarTerminatorSoftness, 0, 100, 5, "%",
         "How gradual the light-to-shadow boundary is on curved surfaces. Low = a crisp, possibly "
         "hard edge where sun meets shadow; high = a soft, gradual falloff. Drives both Attached "
@@ -2974,8 +2982,8 @@ ModResult build_controls_tab(
     static const char* kDebugOptions[] = {"Off", "Shadow Map", "Shadow Factor", "Occlusion",
         "Light UV", "Compare Sign", "Depth Values", "Receiver Range", "Bounds", "Light View",
         "Camera Replay", "Screen Shadows", "SSS Edge Mask", "Receiver Normal", "Cascades",
-        "Shadow Terms", "Facing"};
-    add_select(left, "Debug View", g_cvarDebugView, kDebugOptions, 17,
+        "Shadow Terms", "Facing", "Curvature"};
+    add_select(left, "Debug View", g_cvarDebugView, kDebugOptions, 18,
         "Shadow Map: the cascade depth buffers tiled 2x2 (near / mid / far / Link)<br/>"
         "Shadow Factor: final darkening term<br/>Occlusion: map comparison result<br/>Light "
         "UV: receiver projection coverage in the selected cascade<br/>Compare Sign: current "
@@ -2999,7 +3007,11 @@ ModResult build_controls_tab(
         "shadowing it, and which channel is missing says whether the map or the surface normal "
         "is at fault. The two channels add up to the final shadow factor, so a red-to-green "
         "transition should stay bright all the way across - if it dims in between, that dip is a "
-        "bright artifact in the real frame");
+        "bright artifact in the real frame<br/>"
+        "Facing: RED = the raw shadow map comparison, GREEN = how far each triangle's own face "
+        "turns toward the sun, BLUE = the same for the smooth shading normal<br/>"
+        "Curvature: where Smooth Curved Surfaces acts (white = treated as a curved low-poly "
+        "surface such as a face or arm)");
     return MOD_OK;
 }
 
@@ -3137,7 +3149,11 @@ MOD_EXPORT ModResult mod_initialize(ModError* error) {
     if (result != MOD_OK) {
         return result;
     }
-    result = register_bool_option("smoothTerminator", true, g_cvarSmoothTerminator, error);
+    result = register_bool_option("curvedSurfaces", true, g_cvarCurvedSurfaces, error);
+    if (result != MOD_OK) {
+        return result;
+    }
+    result = register_int_option("curvedPush", 60, g_cvarCurvedPush, error);
     if (result != MOD_OK) {
         return result;
     }
@@ -3482,7 +3498,7 @@ MOD_EXPORT ModResult mod_shutdown(ModError*) {
     g_cvarStrength = 0;
     g_cvarPcf = g_cvarBias = g_cvarBoxRadius = g_cvarContactShadows = g_cvarDebugView = 0;
     g_cvarSlopeBias = g_cvarRpdb = g_cvarNormalOffset = 0;
-    g_cvarAttachedShadows = g_cvarSmoothTerminator = g_cvarTerminatorSoftness = 0;
+    g_cvarAttachedShadows = g_cvarCurvedSurfaces = g_cvarCurvedPush = g_cvarTerminatorSoftness = 0;
     g_cvarSssThickness = g_cvarSssEdgeThreshold = g_cvarSssContrast = g_cvarSssBias =
         g_cvarSssLength = g_cvarSssIgnoreEdges = 0;
     g_cvarSssLengthFar = g_cvarSssLengthRampStart = g_cvarSssLengthRampEnd = 0;

@@ -58,8 +58,8 @@ struct Uniforms {
     shadow_tint_strength: f32,  // 0 = neutral gray shadow, 1 = full sky tint
     terminator_band: f32,     // half-width (in n.L) of the light/shadow transition ramp
     attached_shadows: f32,    // 1 = also shadow surfaces facing away from the sun (n.L term)
-    smooth_terminator: f32,   // 1 = drop the map's self-shadow on facets turned from the light
-    _pad4: f32,
+    curved_smoothing: f32,    // 1 = Smooth Curved Surfaces (low-poly faces, limbs)
+    curved_push: f32,         // world units the map ignores occluders over, on curved surfaces
     world_from_view: mat4x4f, // rotates the view-space authored normal into world space
 }
 
@@ -307,6 +307,56 @@ fn screen_shadow_at(uv: vec2f) -> f32 {
     return textureLoad(screen_shadow, texel, 0i).r;
 }
 
+// ---- Smooth Curved Surfaces ------------------------------------------------------------------
+// The game's characters are low-poly: a face is a few dozen flat triangles with smooth vertex
+// normals. The game lights them per vertex and blends the colours, so they look smooth. This
+// composite shades per pixel, and at cutscene distance that exposes the triangles twice over:
+//   - the shadow map sees the polygons, so near the terminator each triangle shadows itself or not
+//     depending on its own tilt (per-triangle lit and shadowed patches), and
+//   - n.L of a linearly interpolated normal is linear across each triangle, so a narrow terminator
+//     band draws straight edges through it.
+// On tightly curved surfaces the map therefore ignores occluders within `curved_push` world units
+// (the surface itself; the n.L term already shades a convex body's far side) and the band widens to
+// kCurvedBand. Cast shadows from anything farther away (buildings, trees, other characters) stay.
+//
+// The mask comes from CURVATURE, |change of the smooth normal| / distance over a few world units,
+// not from the angle between the smooth and the face normal: that angle restarts at every triangle
+// edge, so a mask built on it would redraw the very edges it is meant to remove. Curvature changes
+// gently from one triangle to the next. Flat world geometry reads ~0; heads, necks and limbs
+// (radius ~5-30 units) read 1. The thresholds are radii of about 250 units (0) and 50 units (1).
+const kCurvedBand: f32 = 0.5;
+const kCurvatureLow: f32 = 0.004;    // 1 / 250 world units
+const kCurvatureHigh: f32 = 0.02;    // 1 / 50 world units
+const kCurvatureSpan: f32 = 4.0;     // world units between the normals compared
+
+fn curvature_mask(uv: vec2f, world: vec3f, depth: f32, n: vec3f, inv_screen: vec2f) -> f32 {
+    // Screen offset covering ~kCurvatureSpan world units: a 2-pixel step on a close-up compares
+    // normals 0.1 units apart, where the 10-bit normal's quantization reads as curvature.
+    let pixel_world = length(world_position_at(uv + vec2f(inv_screen.x, 0.0), depth) - world);
+    let step_px = clamp(kCurvatureSpan / max(pixel_world, 1.0e-4), 2.0, 48.0);
+    var kappa = 0.0;
+    for (var axis = 0; axis < 2; axis += 1) {
+        let offset = select(vec2f(0.0, inv_screen.y), vec2f(inv_screen.x, 0.0), axis == 0) * step_px;
+        let d_plus = scene_depth_at(uv + offset);
+        let d_minus = scene_depth_at(uv - offset);
+        // Side selection, as in cross_normal: compare with the neighbour on the same surface.
+        let use_plus = abs(d_plus - depth) < abs(d_minus - depth);
+        let d2 = select(d_minus, d_plus, use_plus);
+        let uv2 = select(uv - offset, uv + offset, use_plus);
+        if d2 <= 0.0 || abs(d2 - depth) > depth * 0.05 {
+            continue; // sky or another surface: no curvature reading on this axis
+        }
+        let p2 = world_position_at(uv2, d2);
+        let distance = length(p2 - world);
+        if distance < 1.0e-3 {
+            continue;
+        }
+        let n2 = world_normal_at(uv2, p2, d2, inv_screen);
+        kappa = max(kappa, length(n2 - n) / distance);
+    }
+    return smoothstep(kCurvatureLow, kCurvatureHigh, kappa);
+}
+
 // Projection of a (possibly normal-offset) receiver into one cascade's light space.
 struct CascadeProj {
     uv: vec2f,
@@ -377,7 +427,7 @@ fn receiver_plane_bias_uv_from_normal(map: u32, n: vec3f) -> vec2f {
 const kMaxFractionalBias: f32 = 0.001;
 
 fn cascade_occlusion(map: u32, world: vec3f, n: vec3f, n_geom: vec3f, ndl: f32, tan_t: f32,
-    light_facing: f32) -> f32 {
+    light_facing: f32, push: f32) -> f32 {
     // Normal-offset receiver uses the SHADING normal (Holbert): it is a shading-space nudge, and
     // the smooth direction is what keeps it from stepping per facet. The bias plane below uses the
     // GEOMETRIC normal, because it has to describe the triangle this pixel is actually on.
@@ -390,8 +440,12 @@ fn cascade_occlusion(map: u32, world: vec3f, n: vec3f, n_geom: vec3f, ndl: f32, 
     // casters for nothing). This makes one Normal Offset setting behave the same across the whole
     // range of surface orientations.
     let sin_l = sqrt(max(1.0 - ndl * ndl, 0.0));
-    let receiver_world =
-        world + n * (uniforms.normal_offset * uniforms.texel_world[map] * sin_l);
+    // `push` moves the receiver toward the light (Smooth Curved Surfaces): occluders closer than
+    // that along the light ray, i.e. the receiver's own low-poly surface, no longer shadow it.
+    let light_dir = vec3f(
+        uniforms.light_dir_world_x, uniforms.light_dir_world_y, uniforms.light_dir_world_z);
+    let receiver_world = world + n * (uniforms.normal_offset * uniforms.texel_world[map] * sin_l) +
+        light_dir * push;
     let p = project_cascade(map, receiver_world);
     if !p.valid {
         return 0.0;
@@ -499,7 +553,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4f {
         var ndl = 0.0;            // shading n.L: terminator + normal-offset sin scaling
         var tan_t = 0.0;
         var light_facing = 1.0;
-        var geom_facing = 1.0;    // the same ramp on the face normal (Smooth Terminator)
+        var curved = 0.0;         // 0 = flat / gentle, 1 = tightly curved (Smooth Curved Surfaces)
         // KEEP MIRRORED with `normalConsumers` in mod.cpp, which decides whether the receiver
         // normal buffer is bound at all. If this condition is true and the host did not bind,
         // world_normal_at silently returns the inline cross reconstruction - the failure is
@@ -522,12 +576,15 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4f {
             // occluder, not self-shadow, so biasing it there leaks thin geometry) and the attached
             // shadow below. Wider band = softer light/shadow boundary on curved surfaces.
             let band = max(uniforms.terminator_band, 0.02);
-            light_facing = smoothstep(-band, band, ndl);
-            // The same question asked of the TRIANGLE: 0 once its face normal is turned more than
-            // `band` away from the light, 1 from edge-on toward the light. It reaches 1 earlier
-            // than light_facing, so on flat geometry (n == n_geom) min(light_facing, geom_facing)
-            // is exactly light_facing and nothing changes there.
-            geom_facing = smoothstep(-band, 0.0, dot(n_geom, light_dir));
+            // Smooth Curved Surfaces: on a tightly curved low-poly surface (a face, a neck, an
+            // arm) the terminator is widened, so the straight edges of each triangle's linearly
+            // interpolated n.L dissolve into a gradient, as the game's own per-vertex lighting
+            // does (docs/research/face-faceting.md).
+            if uniforms.curved_smoothing != 0.0 {
+                curved = curvature_mask(in.uv, world, depth, n, inv_screen);
+            }
+            light_facing = smoothstep(-mix(band, kCurvedBand, curved),
+                mix(band, kCurvedBand, curved), ndl);
             // Slope bias is a GEOMETRIC term: how steeply the actual triangle is tilted away
             // from the light decides how much depth margin one texel of footprint needs. Taking
             // it from the shading normal mis-sizes the margin on every facet whose true slope
@@ -582,14 +639,15 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4f {
             return vec4f(valid_x, valid_y, valid_depth, 1.0);
         }
 
+        let push = curved * uniforms.curved_push;
         if sel.valid {
-            occlusion = cascade_occlusion(selected, world, n, n_geom, ndl, tan_t, light_facing);
+            occlusion = cascade_occlusion(selected, world, n, n_geom, ndl, tan_t, light_facing, push);
             let blend_start = 1.0 - uniforms.blend_frac;
             if sel.fit > blend_start && selected + 1u < count {
                 let t = saturate((sel.fit - blend_start) / uniforms.blend_frac);
                 occlusion = mix(
                     occlusion,
-                    cascade_occlusion(selected + 1u, world, n, n_geom, ndl, tan_t, light_facing),
+                    cascade_occlusion(selected + 1u, world, n, n_geom, ndl, tan_t, light_facing, push),
                     t);
             } else if uniforms.edge_fade != 0.0 && selected + 1u >= count && sel.fit > blend_start {
                 // Outermost cascade: no farther cascade to hand off to, so its box edge is a
@@ -605,7 +663,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4f {
         // (an empty map compares as fully lit); max() keeps whichever term is darker.
         var link_occlusion = 0.0;
         if uniforms.link_enabled != 0.0 {
-            link_occlusion = cascade_occlusion(3u, world, n, n_geom, ndl, tan_t, light_facing);
+            link_occlusion = cascade_occlusion(3u, world, n, n_geom, ndl, tan_t, light_facing, push);
             occlusion = max(occlusion, link_occlusion);
         }
 
@@ -651,22 +709,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4f {
             //
             // The sum is genuinely monotone in both inputs (d/dm = f >= 0, d/df = m - 1 <= 0),
             // which max() is not in f, and stays within [0,1] because m <= 1.
-            //
-            // Smooth Terminator: the map is ALSO faded by the face normal. A low-poly curved
-            // surface (a face, a neck) is a ring of flat triangles around the terminator. The
-            // smooth shading normal says the surface still faces the sun, but every triangle whose
-            // face normal is turned away is shadowed in the map by the mesh itself: the map sees
-            // the polygons, not the smooth surface they approximate. So the lit side of the
-            // terminator broke into alternating lit and shadowed triangles - the faceted faces in
-            // cutscenes (docs/research/face-faceting.md). On those triangles the map's verdict is
-            // the tessellation shadowing itself, so it is dropped and the smooth n.L term above
-            // decides. The cost is that a real cast shadow on such a triangle is lost too; those
-            // triangles only exist within a facet's angle of the terminator.
-            var map_weight = light_facing;
-            if uniforms.smooth_terminator != 0.0 {
-                map_weight = min(light_facing, geom_facing);
-            }
-            map_occlusion = map_occlusion * map_weight;
+            map_occlusion = map_occlusion * light_facing;
             occlusion = saturate(map_occlusion + (1.0 - light_facing));
         }
 
@@ -686,6 +729,10 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4f {
         // how far the TRIANGLE's face normal turns toward the light (n_geom.L x4), BLUE = the
         // same for the smooth shading normal (n.L x4). Separates per-triangle map artifacts by
         // the triangle's own orientation (docs/research/face-faceting.md).
+        // 17 = the Smooth Curved Surfaces mask (white = treated as a curved low-poly surface).
+        if uniforms.debug_mode == 17u {
+            return vec4f(curved, curved, curved, 1.0);
+        }
         if uniforms.debug_mode == 16u {
             let light_dir = vec3f(
                 uniforms.light_dir_world_x, uniforms.light_dir_world_y, uniforms.light_dir_world_z);
