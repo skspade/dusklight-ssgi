@@ -22,8 +22,10 @@ into `_` and `_` into `__`, so `dev.automata.contact_shadows` becomes
 entry does not load are harmless there; the game keeps them.
 
 As of 2026-11-28, `mods-ssgi` holds SSILVB (bounce 1000% via config), VBAO, Deferred Fog, Contact
-Shadows (`sunEffects=false`), Realtime Sun Shadows and Celestial Orbit. Earlier versions are backed
-up under `~/Projects/ssilvb-phase2/backup-before-rss/` and `~/Projects/ssilvb-phase2/backups/`.
+Shadows (`sunEffects=false`), Realtime Sun Shadows and Celestial Orbit. On 2026-11-29 Realtime Sun
+Shadows was replaced by 1.16.0 (Smooth Curved Surfaces), a linux-only local build from
+`fix/face-faceting`. Earlier versions are backed up under
+`~/Projects/ssilvb-phase2/backup-before-rss/` and `~/Projects/ssilvb-phase2/backups/`.
 
 ## The loop
 
