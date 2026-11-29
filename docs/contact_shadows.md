@@ -300,3 +300,15 @@ normals, in the same composite draw as the shadows.
   `cycleMaskView` picks the debug view for phases 3 and 4.
 - **Caveat.** Characters already get the game's own dynamic lighting, and the composite cannot
   tell them from world geometry, so they are relit too.
+
+### Relight results (2026-11-28, build f0ec3f4, test cycle A = relight on, B = relight off)
+
+| Scene | Brighter > 10% | Darker > 10% | Mean change |
+| :-- | :-- | :-- | :-- |
+| Ordon Village, 5 pm, backlit (sun 30%) | 17% | 18% | +1% |
+| Forest Temple entrance (torches 30%) | 15% | 2% | +8% |
+
+- **Ordon Village.** With the sun in front of the camera, camera-facing walls, trunks and Link's
+  back darken, and the open ground stays as painted.
+- **Forest Temple.** Floor and pillar faces near the torches beside the camera warm up.
+- **Characters are relit too** (see the caveat above).
