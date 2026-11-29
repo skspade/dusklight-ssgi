@@ -1,11 +1,14 @@
 // Contact Shadows - fullscreen multiply composite of the Bend screen-space shadow term.
 //
+// The composite blend is scene x 2 x output, so the shader writes HALF the colour multiplier: 0.5
+// leaves the scene unchanged, below darkens (shadows), above brightens (relight).
+//
 // Drawn into the scene pass right after the opaque world (GFX_STAGE_SCENE_AFTER_OPAQUE), so the
 // translucent lists, Deferred Fog's pass and the game's bloom layer over an already-shadowed
 // world. The visibility texture (1 = lit) comes from res/bend_sss.wgsl and matches the depth
 // snapshot's dimensions. Reversed-Z: sky / cleared pixels have depth 0 and are never shadowed.
 
-// Mirror of CompositeUniforms in src/mod.cpp (keep byte layouts identical; 800 bytes).
+// Mirror of CompositeUniforms in src/mod.cpp (keep byte layouts identical; 1104 bytes).
 struct Uniforms {
     world_from_proj: mat4x4f,  // scene depth unproject (CameraService)
     camera_eye: vec3f,
@@ -32,6 +35,11 @@ struct Uniforms {
     cycle_marker: u32,              // test cycle phase (debug_mode 5): white squares in the marker bar
     point_pad1: u32,
     point_pad2: u32,
+    relight_lights: array<vec4f, 8>,  // world position, reach
+    relight_colors: array<vec4f, 8>,  // colour (peak-normalized), unused
+    relight_sun_color: vec4f,         // key colour, sun/moon strength (0 = off)
+    relight_back_color: vec4f,        // darkening on the side turned away, unused
+    relight_params: vec4f,            // point strength, falloff start, falloff end (x reach), count
 }
 
 @group(0) @binding(0) var scene_depth: texture_2d<f32>;
@@ -139,7 +147,10 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4f {
     let depth = textureLoad(
         scene_depth, texel_at(in.uv, vec2i(textureDimensions(scene_depth))), 0).r;
     if depth <= 0.0 {
-        return vec4f(1.0);
+        if uniforms.debug_mode == 1u || uniforms.debug_mode == 6u {
+            return vec4f(select(1.0, 0.5, uniforms.debug_mode == 6u));
+        }
+        return vec4f(0.5);  // sky: unchanged
     }
     // Only surfaces facing a light receive its cast shadow. A surface facing away is already in
     // its own (attached) shadow, which the game's baked lighting accounts for; the trace would
@@ -203,5 +214,44 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4f {
     // tint is peak-normalized, so this never brightens. Point-light shadows stay neutral.
     let tint_amount = saturate(sun_term * fade / max(uniforms.strength, 1.0e-3));
     let tinted = mix(vec3f(1.0), uniforms.tint, tint_amount * uniforms.tint_strength);
-    return vec4f(vec3f(1.0 - darkening) * tinted, 1.0);
+
+    // Relight: the game bakes its world lighting, so surfaces look the same whichever way the sun
+    // or a nearby flame sits. Surfaces facing the light brighten in its colour, surfaces turned
+    // away darken a little (toward the sky colour for the sun). Where the sun's trace found a
+    // cast shadow, the sun's brightening is withheld, which deepens the shadow naturally.
+    var relight = vec3f(1.0);
+    if has_n {
+        let sun_strength = uniforms.relight_sun_color.w;
+        if sun_strength > 0.0 {
+            let ndl = dot(n, uniforms.light_view);
+            let lit = saturate(ndl) * sun_visibility;
+            let away = saturate(-ndl);
+            relight += sun_strength *
+                (lit * uniforms.relight_sun_color.rgb - away * uniforms.relight_back_color.rgb);
+        }
+        let point_strength = uniforms.relight_params.x;
+        let count = u32(uniforms.relight_params.w);
+        for (var i = 0u; i < min(count, 8u); i++) {
+            let light = uniforms.relight_lights[i];
+            let to_light = light.xyz - world;
+            let light_distance = length(to_light);
+            let reach = max(light.w, 1.0);
+            let atten = 1.0 - smoothstep(uniforms.relight_params.y * reach,
+                uniforms.relight_params.z * reach, light_distance);
+            if atten <= 0.0 {
+                continue;
+            }
+            let l_view = (uniforms.view_from_world *
+                vec4f(to_light / max(light_distance, 1.0e-3), 0.0)).xyz;
+            let ndl = dot(n, l_view);
+            relight += point_strength * atten *
+                (saturate(ndl) * uniforms.relight_colors[i].rgb - vec3f(saturate(-ndl) * 0.35));
+        }
+        relight = mix(vec3f(1.0), max(relight, vec3f(0.0)), fade);
+    }
+    if uniforms.debug_mode == 6u {
+        return vec4f(clamp(relight * 0.5, vec3f(0.0), vec3f(1.0)), 1.0);
+    }
+    let multiplier = clamp(vec3f(1.0 - darkening) * tinted * relight, vec3f(0.0), vec3f(2.0));
+    return vec4f(multiplier * 0.5, 1.0);
 }

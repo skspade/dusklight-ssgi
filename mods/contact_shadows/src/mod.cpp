@@ -92,6 +92,11 @@ ConfigVarHandle g_cvarCycleBNoFixes = 0;
 ConfigVarHandle g_cvarCycleBStrength = 0;
 ConfigVarHandle g_cvarCycleBFalloffStart = 0;
 ConfigVarHandle g_cvarCycleBFalloffEnd = 0;
+ConfigVarHandle g_cvarRelightSun = 0;
+ConfigVarHandle g_cvarRelightPoint = 0;
+ConfigVarHandle g_cvarCycleBRelightSun = 0;
+ConfigVarHandle g_cvarCycleBRelightPoint = 0;
+ConfigVarHandle g_cvarCycleMaskView = 0;
 ConfigVarHandle g_cvarDebugView = 0;
 
 GfxComputeTypeHandle g_computeType = 0;
@@ -192,8 +197,15 @@ struct CompositeUniforms {
     uint32_t sun_active;                     // 1 = the sun/moon trace ran this frame
     uint32_t cycle_marker;  // test cycle: squares drawn at the top centre to identify the phase
     uint32_t point_pad[2];
+    // Relight: directional light from the sun/moon and from up to kMaxRelightLights flames,
+    // applied with the authored normals on top of the game's baked lighting.
+    float relight_lights[8][4];   // world position, reach
+    float relight_colors[8][4];   // colour (peak-normalized), unused
+    float relight_sun_color[4];   // key colour, sun/moon strength (horizon fade baked in)
+    float relight_back_color[4];  // darkening on the side turned away (1 - 0.5 x sky tint)
+    float relight_params[4];      // point strength, falloff start, falloff end (x reach), count
 };
-static_assert(sizeof(CompositeUniforms) == 800);
+static_assert(sizeof(CompositeUniforms) == 1104);
 static_assert(sizeof(CompositeUniforms) % 16 == 0);
 
 struct ComputePayload {
@@ -400,13 +412,14 @@ bool build_composite_pipeline(const gfx_compat::ScenePassLayout& sceneLayout, bo
     if (module == nullptr) {
         return false;
     }
-    // Multiply blend: scene colour *= shadow; scene alpha untouched.
+    // Doubling multiply blend: scene colour *= 2 x src, so the shader writes half the multiplier
+    // and can brighten (relight) as well as darken (shadows). Scene alpha untouched.
     WGPUBlendState blendState{
         .color =
             {
                 .operation = WGPUBlendOperation_Add,
                 .srcFactor = WGPUBlendFactor_Dst,
-                .dstFactor = WGPUBlendFactor_Zero,
+                .dstFactor = WGPUBlendFactor_Src,
             },
         .alpha =
             {
@@ -1090,6 +1103,84 @@ int pick_point_lights(const CameraInfo& camera, int maxCount, bool preferFront, 
     return picked;
 }
 
+// Relight lights: up to 8 flames whose reach comes near Link or the camera, nearest relative to
+// their reach first. No trace, so more lights cost almost nothing. Same reach smoothing and
+// view preference as the traced picks; called after pick_point_lights in the same frame, so the
+// smoothing cache has already advanced.
+constexpr int kMaxRelightLights = 8;
+int pick_relight_lights(const CameraInfo& camera, bool preferFront, bool smoothReach, float lift,
+    float outLights[kMaxRelightLights][4], float outColors[kMaxRelightLights][4]) {
+    SurveyLight lights[105];
+    const int count = collect_lights(lights, 105);
+    cXyz focus{camera.eye[0], camera.eye[1], camera.eye[2]};
+    const daPy_py_c* player = dComIfGp_getLinkPlayer();
+    if (player != nullptr && std::isfinite(player->current.pos.x) &&
+        std::isfinite(player->current.pos.y) && std::isfinite(player->current.pos.z))
+    {
+        focus = player->current.pos;
+    }
+    struct Candidate {
+        int index;
+        float reach;
+        float score;
+    };
+    Candidate candidates[105];
+    int candidateCount = 0;
+    for (int i = 0; i < count; ++i) {
+        const LIGHT_INFLUENCE& l = *lights[i].light;
+        if (!(l.mPow > 1.0f) || !std::isfinite(l.mPow)) {
+            continue;
+        }
+        const float reach = smoothReach ? smoothed_reach(lights[i].light, l.mPow) : l.mPow;
+        const auto distanceTo = [&](float x, float y, float z) {
+            const float dx = l.mPosition.x - x, dy = l.mPosition.y - y, dz = l.mPosition.z - z;
+            return std::sqrt(dx * dx + dy * dy + dz * dz);
+        };
+        const float distance = std::min(distanceTo(focus.x, focus.y, focus.z),
+            distanceTo(camera.eye[0], camera.eye[1], camera.eye[2]));
+        if (distance > reach * 3.0f) {
+            continue;
+        }
+        if (preferFront) {
+            const float* v = camera.view_from_world;
+            const float viewZ = v[2] * l.mPosition.x + v[6] * l.mPosition.y +
+                                v[10] * l.mPosition.z + v[14];
+            if (-viewZ < -reach) {
+                continue;
+            }
+        }
+        bool duplicate = false;
+        for (int k = 0; k < candidateCount; ++k) {
+            const LIGHT_INFLUENCE& o = *lights[candidates[k].index].light;
+            duplicate = duplicate || (o.mPosition.x == l.mPosition.x &&
+                                         o.mPosition.y == l.mPosition.y &&
+                                         o.mPosition.z == l.mPosition.z);
+        }
+        if (!duplicate) {
+            candidates[candidateCount++] = Candidate{i, reach, distance / reach};
+        }
+    }
+    std::sort(candidates, candidates + candidateCount,
+        [](const Candidate& a, const Candidate& b) { return a.score < b.score; });
+    const int picked = std::min(candidateCount, kMaxRelightLights);
+    for (int k = 0; k < picked; ++k) {
+        const LIGHT_INFLUENCE& l = *lights[candidates[k].index].light;
+        outLights[k][0] = l.mPosition.x;
+        outLights[k][1] = l.mPosition.y + lift;
+        outLights[k][2] = l.mPosition.z;
+        outLights[k][3] = candidates[k].reach;
+        const float r = std::max<float>(l.mColor.r, 0.0f);
+        const float g = std::max<float>(l.mColor.g, 0.0f);
+        const float b = std::max<float>(l.mColor.b, 0.0f);
+        const float peak = std::max(std::max(r, g), b);
+        outColors[k][0] = peak > 1.0f ? r / peak : 1.0f;
+        outColors[k][1] = peak > 1.0f ? g / peak : 1.0f;
+        outColors[k][2] = peak > 1.0f ? b / peak : 1.0f;
+        outColors[k][3] = 0.0f;
+    }
+    return picked;
+}
+
 // `light` is homogeneous: (direction toward the light, 0) for the sun or moon, (world position, 1)
 // for a point light. Bend takes both.
 bool push_trace(const GfxResolvedTargets& resolved, const CameraInfo& camera, const float light[4],
@@ -1263,7 +1354,8 @@ void on_scene_after_opaque(ModContext*, const GfxStageContext* stageCtx, void*) 
         return bValue >= 0 ? bValue : get_int_option(a, fallback);
     };
     const int64_t requestedDebug =
-        cyclePhase >= 3 ? 1 : (cyclePhase >= 1 ? 0 : get_int_option(g_cvarDebugView, 0));
+        cyclePhase >= 3 ? get_int_option(g_cvarCycleMaskView, 1)
+                        : (cyclePhase >= 1 ? 0 : get_int_option(g_cvarDebugView, 0));
     ++g_timingFrame;
     log_timing(g_timingFrame);
     const bool timedFrame =
@@ -1292,7 +1384,26 @@ void on_scene_after_opaque(ModContext*, const GfxStageContext* stageCtx, void*) 
               fixes && get_bool_option(g_cvarPreferFront, true),
               fixes && get_bool_option(g_cvarSmoothReach, true), picks)
         : 0;
-    if (!sunWanted && pickCount == 0) {
+    // Relight strengths (percent); the B side of the test cycle can override them.
+    const float relightSun = static_cast<float>(std::clamp<int64_t>(
+                                sideOption(g_cvarRelightSun, g_cvarCycleBRelightSun, 30), 0, 100)) /
+                            100.0f;
+    const float relightPoint =
+        static_cast<float>(std::clamp<int64_t>(
+            sideOption(g_cvarRelightPoint, g_cvarCycleBRelightPoint, 40), 0, 100)) /
+        100.0f;
+    float relightLights[kMaxRelightLights][4] = {};
+    float relightColors[kMaxRelightLights][4] = {};
+    const int relightCount = relightPoint > 0.0f
+        ? pick_relight_lights(camera, fixes && get_bool_option(g_cvarPreferFront, true),
+              fixes && get_bool_option(g_cvarSmoothReach, true),
+              fixes ? static_cast<float>(
+                          std::clamp<int64_t>(get_int_option(g_cvarPointLift, 40), 0, 300))
+                    : 0.0f,
+              relightLights, relightColors)
+        : 0;
+    const bool sunRelight = sunWanted && relightSun > 0.0f;
+    if (!sunWanted && pickCount == 0 && relightCount == 0) {
         return;
     }
 
@@ -1300,19 +1411,21 @@ void on_scene_after_opaque(ModContext*, const GfxStageContext* stageCtx, void*) 
     // returns null and enables it from the next frame), and it is absent with MSAA on or on the
     // compatibility renderers; until it arrives every surface is treated as facing the light.
     const bool facingOnly = get_bool_option(g_cvarFacingOnly, true);
+    const bool wantNormals = facingOnly || sunRelight || relightCount > 0;
     GfxResolveDesc resolveDesc = GFX_RESOLVE_DESC_INIT;
     resolveDesc.color = false;
     resolveDesc.depth = true;
-    gfx_compat::request_normal(resolveDesc, facingOnly);
+    gfx_compat::request_normal(resolveDesc, wantNormals);
     GfxResolvedTargets resolved = GFX_RESOLVED_TARGETS_INIT;
     if (svc_gfx->resolve_pass(mod_ctx, &resolveDesc, &resolved) != MOD_OK ||
         resolved.depth == nullptr || resolved.width < 64 || resolved.height < 64)
     {
         return;
     }
-    const WGPUTextureView sceneNormal = facingOnly ? gfx_compat::resolved_normal(resolved) : nullptr;
+    const WGPUTextureView sceneNormal =
+        wantNormals ? gfx_compat::resolved_normal(resolved) : nullptr;
     const uint32_t debugView =
-        static_cast<uint32_t>(std::clamp<int64_t>(requestedDebug, 0, 3));
+        requestedDebug == 6 ? 6u : static_cast<uint32_t>(std::clamp<int64_t>(requestedDebug, 0, 3));
     const float sunLight[4] = {dirToLight[0], dirToLight[1], dirToLight[2], 0.0f};
     const bool sunTraced =
         sunWanted && push_trace(resolved, camera, sunLight, 0, debugView, 0.0f, timedFrame);
@@ -1344,7 +1457,7 @@ void on_scene_after_opaque(ModContext*, const GfxStageContext* stageCtx, void*) 
             resolved, camera, pointLight, 1 + i, debugView, ignorePx, timedFrame);
         anyPoint = anyPoint || pointTraced[i];
     }
-    if (!sunTraced && !anyPoint) {
+    if (!sunTraced && !anyPoint && !sunRelight && relightCount == 0) {
         return;
     }
 
@@ -1360,6 +1473,22 @@ void on_scene_after_opaque(ModContext*, const GfxStageContext* stageCtx, void*) 
               static_cast<float>(std::clamp<int64_t>(get_int_option(g_cvarStrength, 50), 0, 100)) /
               100.0f;
     uniforms.sun_active = sunTraced ? 1u : 0u;
+    // Relight. Sun key colour: warm by day, cool by moonlight; the side turned away darkens toward
+    // the sky colour. Both fade at the horizon like the shadows.
+    if (sunRelight) {
+        const float key[3] = {moon ? 0.75f : 1.0f, moon ? 0.85f : 0.93f, moon ? 1.0f : 0.82f};
+        std::memcpy(uniforms.relight_sun_color, key, sizeof(key));
+        uniforms.relight_sun_color[3] = relightSun * fade * moonScale;
+        float sky[3] = {1.0f, 1.0f, 1.0f};
+        compute_sky_tint(sky);
+        for (int c = 0; c < 3; ++c) {
+            uniforms.relight_back_color[c] = 1.0f - 0.5f * sky[c];
+        }
+    }
+    std::memcpy(uniforms.relight_lights, relightLights, sizeof(relightLights));
+    std::memcpy(uniforms.relight_colors, relightColors, sizeof(relightColors));
+    uniforms.relight_params[0] = relightPoint;
+    uniforms.relight_params[3] = static_cast<float>(relightCount);
     std::memcpy(
         uniforms.view_from_world, camera.view_from_world, sizeof(uniforms.view_from_world));
     const float pointStrength = static_cast<float>(std::clamp<int64_t>(
@@ -1386,6 +1515,8 @@ void on_scene_after_opaque(ModContext*, const GfxStageContext* stageCtx, void*) 
             uniforms.point_params[i][3] = falloffEnd;
         }
     }
+    uniforms.relight_params[1] = falloffStart;
+    uniforms.relight_params[2] = falloffEnd;
     uniforms.tint[0] = uniforms.tint[1] = uniforms.tint[2] = 1.0f;
     const float tintStrength =
         static_cast<float>(std::clamp<int64_t>(get_int_option(g_cvarTint, 0), 0, 100)) / 100.0f;
@@ -1545,6 +1676,16 @@ ModResult build_controls_tab(
     add_number(left, "Terminator Softness", g_cvarTerminator,
         "How gradually shadowing fades in as a surface turns toward the sun.", 0, 100, 5, "%");
 
+    svc_ui->pane_add_section(mod_ctx, left, "Relight");
+    add_number(left, "Sun Relight", g_cvarRelightSun,
+        "Lights the game's baked surfaces by the sun or moon: surfaces facing it brighten and "
+        "warm, surfaces turned away darken toward the sky colour.",
+        0, 100, 5, "%");
+    add_number(left, "Torch Relight", g_cvarRelightPoint,
+        "Lights surfaces near torches and fires in the flame's colour, by how they face it. Up to "
+        "8 lights, no trace.",
+        0, 100, 5, "%");
+
     svc_ui->pane_add_section(mod_ctx, left, "Torches and Fires");
     add_toggle(left, "Point Light Shadows", g_cvarPointLights,
         "Traces shadows from the nearest torches, fires and the lit lantern, indoors and out.");
@@ -1610,12 +1751,12 @@ ModResult build_controls_tab(
         300000, 500, nullptr);
 
     svc_ui->pane_add_section(mod_ctx, right, "Debug");
-    static const char* kDebugOptions[] = {
-        "Off", "Shadow Mask", "Edge Mask", "Raw Trace", "Light Markers"};
+    static const char* kDebugOptions[] = {"Off", "Shadow Mask", "Edge Mask", "Raw Trace",
+        "Light Markers", "(internal)", "Relight"};
     add_select(right, "Debug View", g_cvarDebugView,
         "Shadow Mask: the darkening actually applied (white = none). Edge Mask: the trace's edge "
         "detection. Raw Trace: the traced visibility before the sunlit-surface and distance fades.",
-        kDebugOptions, 5);
+        kDebugOptions, 7);
     add_toggle(right, "Light Survey", g_cvarLightSurvey,
         "Logs the game's point lights (position, colour, power) whenever the room or the set of "
         "lights changes. Light Markers draws them on screen, indoors too.");
@@ -1759,6 +1900,11 @@ MOD_EXPORT ModResult mod_initialize(ModError* error) {
         {"cycleBStrength", -1, &g_cvarCycleBStrength},
         {"cycleBFalloffStart", -1, &g_cvarCycleBFalloffStart},
         {"cycleBFalloffEnd", -1, &g_cvarCycleBFalloffEnd},
+        {"relightSun", 30, &g_cvarRelightSun},
+        {"relightPoint", 40, &g_cvarRelightPoint},
+        {"cycleBRelightSun", -1, &g_cvarCycleBRelightSun},
+        {"cycleBRelightPoint", -1, &g_cvarCycleBRelightPoint},
+        {"cycleMaskView", 1, &g_cvarCycleMaskView},
         {"debugMode", 0, &g_cvarDebugView},
     };
     for (const auto& opt : intOptions) {
@@ -1843,6 +1989,8 @@ MOD_EXPORT ModResult mod_shutdown(ModError*) {
     g_cvarCycleStart = g_cvarCyclePeriod = g_cvarGpuTiming = 0;
     g_cvarFalloffStart = g_cvarFalloffEnd = g_cvarCycleBNoFixes = 0;
     g_cvarCycleBStrength = g_cvarCycleBFalloffStart = g_cvarCycleBFalloffEnd = 0;
+    g_cvarRelightSun = g_cvarRelightPoint = g_cvarCycleBRelightSun = g_cvarCycleBRelightPoint = 0;
+    g_cvarCycleMaskView = 0;
     g_cycleClockStarted = false;
     g_lastCyclePhase = -2;
     g_timingFrame = 0;

@@ -72,7 +72,7 @@ composite.
 | `ignoreEdges` | off | |
 | `bias` | 0 % | receiver bias; blunt |
 | `distanceFade`, `fadeStart`, `fadeEnd` | on, 8000, 25000 | world units from the camera |
-| `debugMode` | 0 | 1 = Shadow Mask, 2 = Edge Mask, 3 = Raw Trace, 4 = Light Markers |
+| `debugMode` | 0 | 1 = Shadow Mask, 2 = Edge Mask, 3 = Raw Trace, 4 = Light Markers, 6 = Relight |
 | `lightSurvey` | off | log the game's point lights on every room or light-set change |
 | `pointLights` | on | trace the nearest torches, fires and lit lantern |
 | `pointStrength` | 65 % | darkening of a fully shadowed pixel near a point light |
@@ -83,6 +83,8 @@ composite.
 | `gpuTiming` | off | trace timings in the log (needs TimestampQuery) |
 | `pointFalloffStart`, `pointFalloffEnd` | 60, 130 | % of reach: full shadow up to start, none from end |
 | `cycleB*` | -1 / off | test cycle B side; see 0.7.0 |
+| `relightSun`, `relightPoint` | 30, 40 % | relight strengths; see 0.8.0 |
+| `cycleMaskView` | 1 | debug view used in test-cycle phases 3 and 4 |
 
 ## Tuning notes (2026-11-28, 2560×1440)
 
@@ -268,3 +270,29 @@ more than 10% against the off phase.
 - **Ignore Edge Pixels** does not remove the pillar streaks.
 - **What remains.** Forest Temple torches mostly shadow the character standing between them and
   the camera. A light-falloff tweak cannot change that.
+
+## Relight (0.8.0)
+
+The game bakes its world lighting, so surfaces look the same whichever way the sun or a nearby
+flame sits. Relight adds directional light on top of the baked lighting. It uses the authored
+normals, in the same composite draw as the shadows.
+
+- **Sun and moon** (`relightSun`, 30%). Brightening is `strength × saturate(n·l) × sun
+  visibility × key colour`, where the key colour is warm (1, 0.93, 0.82) by day and cool
+  (0.75, 0.85, 1) under the moon. Surfaces turned away darken by `strength × saturate(−n·l) ×
+  (1 − 0.5 × sky tint)`, which shifts them toward the sky colour. Strength carries the horizon
+  fade and the moon scale. Where the trace found a cast shadow, the sun's brightening is withheld,
+  which deepens the shadow.
+- **Flames** (`relightPoint`, 40%). Up to 8 lights are chosen like the traced ones but without a
+  trace: nearest to Link or the camera relative to their reach, the same lift, flicker smoothing
+  and view preference. Each adds `strength × falloff × saturate(n·l) × flame colour` and subtracts
+  `0.35 × saturate(−n·l)`. The falloff is the torch-shadow falloff (60–130% of reach).
+- **Blend.** The composite blend is now `scene × 2 × output` (src factor Dst, dst factor Src), so
+  the shader writes half the multiplier. 0.5 leaves the scene unchanged, which lets one draw both
+  darken and brighten. The multiplier is clamped to 0–2, and the camera-distance fade applies to
+  relight too.
+- **Debug view 6 (Relight)** shows `relight × 0.5`, where mid grey means unchanged.
+- **Test cycle.** `cycleBRelightSun` and `cycleBRelightPoint` set the B side, and
+  `cycleMaskView` picks the debug view for phases 3 and 4.
+- **Caveat.** Characters already get the game's own dynamic lighting, and the composite cannot
+  tell them from world geometry, so they are relit too.
