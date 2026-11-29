@@ -1,16 +1,14 @@
 # Realtime Sun Shadows
 
-> **Unreleased mod, potentially outdated.** This mod is not built or released, and this document was not re-audited
-> against the current code or the `v2.0.0` pin. See `docs/unreleased/README.md` before relying on it.
+> **Being ported (contact-shadows branch, 2026-11-28).** The mod builds again against the current
+> SDK, and it has been tested headless on the v2.0.3 game. The rest of this document predates the
+> port; see "Port to v2.0.3" at the end for what changed.
 
 Mod id `dev.automata.realtime_sun_shadows`. Game-linked: includes game headers, hooks game
 functions, and (on Windows) links the platform release's `windows-amd64.lib` import library.
 
-**Depends on the Depth to Normal mod** (`dev.automata.depth_to_normal`) as of 1.7.0. Shadows no
-longer reconstructs its own receiver normals — it imports the shared world-space normal from that
-provider and only applies its own bilateral smoothing (the one normal treatment unique to the
-shadow bias). This is a hard dependency (a required service import): the loader disables Realtime
-Sun Shadows if Depth to Normal is not installed and enabled. Install both together.
+Receiver normals now come from the host's authored normal snapshot (`common/gfx_normal_compat.h`).
+The retired Depth to Normal provider is no longer imported.
 
 ## Architecture (based on the upstream `shadow_mod` demo)
 
@@ -650,3 +648,30 @@ symptoms otherwise, and Shadow Factor alone cannot tell them apart.
 - ABI-coupled: after any re-platform this mod must be rebuilt against the new
   `windows-amd64.lib` import library; the `GameService` major version rejects a mismatched load
   cleanly.
+
+## Port to v2.0.3 (2026-11-28)
+
+- **Hooks.** All 8 hook targets, and those of Celestial Orbit and Effect Remover, are identical in
+  v2.0.0 and v2.0.3. The audit is in the session scratchpad report. On the user's v2.0.3, all hooks
+  attach: no "did not resolve" warnings, 9/9 mods active.
+- **Normals.** The Depth to Normal import and its `graphics_hub/include` path are removed. The
+  composite's own resolve requests the authored snapshot, and the `normalConsumers` gate moved
+  above it. `world_normal_at` decodes the snapshot: view space, `n·0.5+0.5`, alpha validity,
+  depth weights from the scene depth binding, rotated by a new `world_from_view` uniform
+  (`ShadowUniforms` 528 → 592 bytes). The depth-derived face normal for the bias was already
+  rebuilt in the shader. Debug view 13 shows smooth world-space authored normals.
+- **Pipelines.** The composite and debug pipelines are built lazily per `GfxDrawContext::layout.key`
+  (`ensure_composite_pipeline`). Each keeps its own key, because they draw into different passes.
+- **Viewport.** The game camera is restored only after `resolve_pass` has ended each cascade's
+  offscreen pass (`docs/mod-api-notes.md`).
+- **Indoors.** With the map off, the sun-direction screen-space trace no longer runs. The light
+  indoors is torches, and Contact Shadows traces those. `indoorContact` restores the old
+  behaviour.
+- **Cost** (vsync off, uncapped interpolated frames, RX 9070 XT, 2560×1440): +1.25 ms median and
+  +1.5 ms p95 in Ordon Village, +1.46 / +1.62 ms in Faron. Upstream's single-map demo costs about
+  +0.7 ms in Ordon.
+- **With Contact Shadows.** Contact Shadows' `sunEffects` set off hands the sun and moon to this
+  mod. Torch shadows and torch relight keep running.
+- **Not yet checked.** Deferred Fog light shafts with this mod loaded (the old viewport risk), and
+  two-sided casters on foliage, though Faron ran without errors. Tuning is still to do: the
+  default Strength 45 shadows most of Faron's clearing under the canopy.
