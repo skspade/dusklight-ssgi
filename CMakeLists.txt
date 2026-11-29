@@ -61,13 +61,6 @@ add_subdirectory(mods/smaa)
 add_subdirectory(mods/deferred_fog)
 add_subdirectory(mods/contact_shadows)
 
-# Upstream's own "[Demo] Dynamic Shadows" (mods/shadow_mod in the fetched game tree, CC0, by
-# encounter), built unchanged as a reference for the Realtime Sun Shadows port: it runs on the
-# game build the pin names and is the base that mod was written from.
-option(BUILD_UPSTREAM_SHADOW_DEMO "Package upstream's shadow_mod demo" ON)
-if (BUILD_UPSTREAM_SHADOW_DEMO AND EXISTS "${DUSKLIGHT_DIR}/mods/shadow_mod/CMakeLists.txt")
-    add_subdirectory("${DUSKLIGHT_DIR}/mods/shadow_mod" upstream-shadow-mod)
-endif ()
 
 # deferred_fog is game-linked: after any pin bump, re-check its ten DEFINE_HOOK targets by name in
 # the new tree and test it in-game; a clean compile does not prove the hooks resolve.
