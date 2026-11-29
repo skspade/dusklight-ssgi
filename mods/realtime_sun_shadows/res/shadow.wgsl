@@ -324,17 +324,28 @@ fn screen_shadow_at(uv: vec2f) -> f32 {
 // edge, so a mask built on it would redraw the very edges it is meant to remove. Curvature changes
 // gently from one triangle to the next. Flat world geometry reads ~0; heads, necks and limbs
 // (radius ~5-30 units) read 1. The thresholds are radii of about 250 units (0) and 50 units (1).
+//
+// A hard crease (plank edges, fence rails, box corners) also changes the normal over a few units,
+// but there the shading normal IS the face normal on both sides (flat-shaded, split normals). A
+// smooth low-poly surface is the opposite: its interpolated normal departs from each triangle's
+// face normal almost everywhere. So curvature only counts where the smooth and face normals
+// disagree, taken as the largest disagreement over the same 2-3 sample points (any one point can
+// sit where the two happen to agree, near a triangle's middle).
 const kCurvedBand: f32 = 0.5;
 const kCurvatureLow: f32 = 0.004;    // 1 / 250 world units
 const kCurvatureHigh: f32 = 0.02;    // 1 / 50 world units
 const kCurvatureSpan: f32 = 4.0;     // world units between the normals compared
+const kSmoothLow: f32 = 0.0005;      // 1 - cos: ~2 degrees between smooth and face normal
+const kSmoothHigh: f32 = 0.003;      // ~4.5 degrees
 
-fn curvature_mask(uv: vec2f, world: vec3f, depth: f32, n: vec3f, inv_screen: vec2f) -> f32 {
+fn curvature_mask(uv: vec2f, world: vec3f, depth: f32, n: vec3f, n_geom: vec3f,
+    inv_screen: vec2f) -> f32 {
     // Screen offset covering ~kCurvatureSpan world units: a 2-pixel step on a close-up compares
     // normals 0.1 units apart, where the 10-bit normal's quantization reads as curvature.
     let pixel_world = length(world_position_at(uv + vec2f(inv_screen.x, 0.0), depth) - world);
     let step_px = clamp(kCurvatureSpan / max(pixel_world, 1.0e-4), 2.0, 48.0);
     var kappa = 0.0;
+    var smooth_shaded = 1.0 - dot(n, n_geom);
     for (var axis = 0; axis < 2; axis += 1) {
         let offset = select(vec2f(0.0, inv_screen.y), vec2f(inv_screen.x, 0.0), axis == 0) * step_px;
         let d_plus = scene_depth_at(uv + offset);
@@ -353,8 +364,10 @@ fn curvature_mask(uv: vec2f, world: vec3f, depth: f32, n: vec3f, inv_screen: vec
         }
         let n2 = world_normal_at(uv2, p2, d2, inv_screen);
         kappa = max(kappa, length(n2 - n) / distance);
+        smooth_shaded = max(smooth_shaded, 1.0 - dot(n2, geometric_normal_at(uv2, p2, d2, inv_screen)));
     }
-    return smoothstep(kCurvatureLow, kCurvatureHigh, kappa);
+    return smoothstep(kCurvatureLow, kCurvatureHigh, kappa) *
+        smoothstep(kSmoothLow, kSmoothHigh, smooth_shaded);
 }
 
 // Projection of a (possibly normal-offset) receiver into one cascade's light space.
@@ -581,7 +594,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4f {
             // interpolated n.L dissolve into a gradient, as the game's own per-vertex lighting
             // does (docs/research/face-faceting.md).
             if uniforms.curved_smoothing != 0.0 {
-                curved = curvature_mask(in.uv, world, depth, n, inv_screen);
+                curved = curvature_mask(in.uv, world, depth, n, n_geom, inv_screen);
             }
             light_facing = smoothstep(-mix(band, kCurvedBand, curved),
                 mix(band, kCurvedBand, curved), ndl);

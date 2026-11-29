@@ -2587,7 +2587,7 @@ void composite_map_pass(int64_t debugMode) {
     // docs/research/face-faceting.md).
     uniforms.curved_smoothing = get_bool_option(g_cvarCurvedSurfaces, true) ? 1.0f : 0.0f;
     uniforms.curved_push =
-        static_cast<float>(std::clamp<int64_t>(get_int_option(g_cvarCurvedPush, 60), 0, 200));
+        static_cast<float>(std::clamp<int64_t>(get_int_option(g_cvarCurvedPush, 30), 0, 200));
     uniforms.terminator_band =
         static_cast<float>(std::clamp<int64_t>(get_int_option(g_cvarTerminatorSoftness, 20), 0, 100)) /
         100.0f * 0.5f;
@@ -3153,7 +3153,7 @@ MOD_EXPORT ModResult mod_initialize(ModError* error) {
     if (result != MOD_OK) {
         return result;
     }
-    result = register_int_option("curvedPush", 60, g_cvarCurvedPush, error);
+    result = register_int_option("curvedPush", 30, g_cvarCurvedPush, error);
     if (result != MOD_OK) {
         return result;
     }
