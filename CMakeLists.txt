@@ -60,11 +60,14 @@ add_subdirectory(mods/vbao)
 add_subdirectory(mods/smaa)
 add_subdirectory(mods/deferred_fog)
 add_subdirectory(mods/contact_shadows)
+add_subdirectory(mods/button_layout)
 
 
 # deferred_fog is game-linked: after any pin bump, re-check its ten DEFINE_HOOK targets by name in
 # the new tree and test it in-game; a clean compile does not prove the hooks resolve.
 # contact_shadows is game-linked without hooks: it reads g_env_light and calls dKy_Indoor_check.
+# button_layout is game-linked: hooks dMeter2Draw_c::draw and J2DScreen::draw (checked identical in
+# v2.0.0 and v2.0.3) and moves panes of the HUD screen zelda_game_image.blo.
 
 # Being ported on the contact-shadows branch (2026-11-28). Every hook target of these was checked
 # against v2.0.0 and v2.0.3 (identical); Realtime Sun Shadows now reads the host's authored normals

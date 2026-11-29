@@ -1,0 +1,7 @@
+{
+  "id": "dev.automata.button_layout",
+  "name": "Diamond Button Layout",
+  "version": "1.0.0",
+  "author": "automata.",
+  "description": "Rearranges the button cluster in the upper right so A, B, X and Y sit where they are on a Steam Controller, Steam Deck or Xbox-style pad: Y on top, X on the left, B on the right and A at the bottom. Each button's item and action label move with it. Only the picture changes; the controls are untouched."
+}
