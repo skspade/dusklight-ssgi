@@ -86,6 +86,7 @@ composite.
 | `relightSun`, `relightPoint` | 30, 30 % | relight strengths; see 0.8.0 |
 | `cycleMaskView` | 1 | debug view used in test-cycle phases 3 and 4 |
 | `longShadows`, `longScale`, `longStrength` | on, 4, 80 % | long-shadow trace; see 0.9.0 |
+| `sunEffects` | on | off hands the sun to Realtime Sun Shadows: no sun or long trace, no sun relight; torches keep running |
 
 ## Tuning notes (2026-11-28, 2560×1440)
 

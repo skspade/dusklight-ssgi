@@ -103,6 +103,7 @@ ConfigVarHandle g_cvarLongStrength = 0;
 ConfigVarHandle g_cvarCycleBNoLong = 0;
 ConfigVarHandle g_cvarLongBias = 0;
 ConfigVarHandle g_cvarLongIgnoreEdges = 0;
+ConfigVarHandle g_cvarSunEffects = 0;
 ConfigVarHandle g_cvarDebugView = 0;
 
 GfxComputeTypeHandle g_computeType = 0;
@@ -1458,7 +1459,10 @@ void on_scene_after_opaque(ModContext*, const GfxStageContext* stageCtx, void*) 
     float dirToLight[3] = {0.0f, 1.0f, 0.0f};
     float fade = 0.0f;
     bool moon = false;
-    const bool sunWanted = !(inside && get_bool_option(g_cvarIndoorDisable, true)) &&
+    // Sun Effects off hands the sun and moon to Realtime Sun Shadows (shadow maps): no sun trace,
+    // no long shadows, no sun relight. Torch shadows and torch relight keep running.
+    const bool sunWanted = get_bool_option(g_cvarSunEffects, true) &&
+                           !(inside && get_bool_option(g_cvarIndoorDisable, true)) &&
                            compute_light(dirToLight, fade, moon);
     // Torches, fires and the lantern, indoors and out.
     PointPick picks[kMaxPointLights] = {};
@@ -1786,6 +1790,9 @@ ModResult build_controls_tab(
     add_number(left, "Sky Tint", g_cvarTint,
         "Tints shadows toward the sky colour so they read as skylit instead of grey.", 0, 100, 5,
         "%");
+    add_toggle(left, "Sun Effects", g_cvarSunEffects,
+        "Sun and moon shadows, long shadows and sun relight. Turn off when Realtime Sun Shadows "
+        "draws the sun's shadows with shadow maps; torch shadows and torch relight keep running.");
     add_toggle(left, "Disable Indoors", g_cvarIndoorDisable,
         "Turns the sun and moon shadows off on indoor stages, where there is no sun to cast from. "
         "Torch and fire shadows still run.");
@@ -2000,6 +2007,7 @@ MOD_EXPORT ModResult mod_initialize(ModError* error) {
         {"longShadows", true, &g_cvarLongShadows},
         {"cycleBNoLong", false, &g_cvarCycleBNoLong},
         {"longIgnoreEdges", true, &g_cvarLongIgnoreEdges},
+        {"sunEffects", true, &g_cvarSunEffects},
     };
     for (const auto& opt : boolOptions) {
         result = register_bool_option(opt.name, opt.defaultValue, *opt.handle, error);
@@ -2142,7 +2150,7 @@ MOD_EXPORT ModResult mod_shutdown(ModError*) {
     g_cvarRelightSun = g_cvarRelightPoint = g_cvarCycleBRelightSun = g_cvarCycleBRelightPoint = 0;
     g_cvarCycleMaskView = 0;
     g_cvarLongShadows = g_cvarLongScale = g_cvarLongStrength = g_cvarCycleBNoLong = 0;
-    g_cvarLongBias = g_cvarLongIgnoreEdges = 0;
+    g_cvarLongBias = g_cvarLongIgnoreEdges = g_cvarSunEffects = 0;
     g_cycleClockStarted = false;
     g_lastCyclePhase = -2;
     g_timingFrame = 0;
