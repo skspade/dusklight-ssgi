@@ -11,6 +11,7 @@ these mods use it, and the rules that have caused silent failures.
 | `deferred_fog.md` | Deferred Fog: where in the frame the fog is re-applied and why, how it is captured and suppressed, hooks, options, debug views, limitations, Wolf Senses | working on fog |
 | `deferred_fog_underwater_notes.md` | A designed but **unbuilt** Deferred Fog feature: fading AO on submerged terrain | picking that feature up |
 | `steamos-dev-loop.md` | Building, testing and installing on the SteamOS gaming PC: Steam entries, CI download, headless captures, test cycle | working on that machine |
+| `button_layout.md` | Diamond Button Layout: the A/B/X/Y cluster in the Steam Controller / Xbox diamond; how panes are moved and labels placed | working on the HUD cluster |
 | `contact_shadows.md` | Contact Shadows (experimental): screen-space sun shadows split out of Realtime Sun Shadows | working on shadows |
 | `smaa.md` | SMAA: pipeline, options, debug views, scope and limits | working on antialiasing |
 | `editing-options.md` | Changing a default, hiding an option, editing a mod description, adding an icon | making a small tuning change |

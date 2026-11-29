@@ -29,6 +29,11 @@ up under `~/Projects/ssilvb-phase2/backup-before-rss/` and `~/Projects/ssilvb-ph
 
 There is no compiler on this machine. CI builds every push in about a minute.
 
+**Local build, no push:** `tools/steamos/local_build.sh <mod> [<mod>...]` builds the committed
+tree for linux-x86_64 in a rootless podman Ubuntu 24.04 container (CI's Linux leg) and leaves
+`~/Projects/ssilvb-phase2/local-build/src/build/mods/<mod>.dusk`. Uncommitted edits are not built.
+Good for testing on this machine; releases still come from CI (all platforms, merged).
+
 1. **Change code** on a branch. The working branch is `contact-shadows`; it holds everything since
    Phase 2.
 2. **Check shaders locally:**
