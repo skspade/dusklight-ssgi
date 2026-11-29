@@ -86,6 +86,12 @@ ConfigVarHandle g_cvarSmoothReach = 0;
 ConfigVarHandle g_cvarCycleStart = 0;
 ConfigVarHandle g_cvarCyclePeriod = 0;
 ConfigVarHandle g_cvarGpuTiming = 0;
+ConfigVarHandle g_cvarFalloffStart = 0;
+ConfigVarHandle g_cvarFalloffEnd = 0;
+ConfigVarHandle g_cvarCycleBNoFixes = 0;
+ConfigVarHandle g_cvarCycleBStrength = 0;
+ConfigVarHandle g_cvarCycleBFalloffStart = 0;
+ConfigVarHandle g_cvarCycleBFalloffEnd = 0;
 ConfigVarHandle g_cvarDebugView = 0;
 
 GfxComputeTypeHandle g_computeType = 0;
@@ -182,7 +188,7 @@ struct CompositeUniforms {
     // Point lights (torches, fires, the lantern).
     float view_from_world[16];
     float point_lights[kMaxPointLights][4];  // world position, reach (the game's mPow)
-    float point_params[kMaxPointLights][4];  // strength, traced (1/0), unused, unused
+    float point_params[kMaxPointLights][4];  // strength, traced, falloff start, end (x reach)
     uint32_t sun_active;                     // 1 = the sun/moon trace ran this frame
     uint32_t cycle_marker;  // test cycle: squares drawn at the top centre to identify the phase
     uint32_t point_pad[2];
@@ -1248,8 +1254,14 @@ void on_scene_after_opaque(ModContext*, const GfxStageContext* stageCtx, void*) 
         }
         return;
     }
-    // Phases 2 and 4 run without the four torch fixes, for an A/B in the same session.
-    const bool fixes = cyclePhase != 2 && cyclePhase != 4;
+    // Phases 2 and 4 are the cycle's B side: the cycleB* settings where they are set (>= 0), and
+    // without the torch fixes when Cycle B Without Fixes is on. Elsewhere B equals A.
+    const bool sideB = cyclePhase == 2 || cyclePhase == 4;
+    const bool fixes = !(sideB && get_bool_option(g_cvarCycleBNoFixes, false));
+    const auto sideOption = [&](ConfigVarHandle a, ConfigVarHandle b, int64_t fallback) {
+        const int64_t bValue = sideB ? get_int_option(b, -1) : -1;
+        return bValue >= 0 ? bValue : get_int_option(a, fallback);
+    };
     const int64_t requestedDebug =
         cyclePhase >= 3 ? 1 : (cyclePhase >= 1 ? 0 : get_int_option(g_cvarDebugView, 0));
     ++g_timingFrame;
@@ -1350,15 +1362,28 @@ void on_scene_after_opaque(ModContext*, const GfxStageContext* stageCtx, void*) 
     uniforms.sun_active = sunTraced ? 1u : 0u;
     std::memcpy(
         uniforms.view_from_world, camera.view_from_world, sizeof(uniforms.view_from_world));
-    const float pointStrength =
-        static_cast<float>(std::clamp<int64_t>(get_int_option(g_cvarPointStrength, 50), 0, 100)) /
-        100.0f;
+    const float pointStrength = static_cast<float>(std::clamp<int64_t>(
+                                    sideOption(g_cvarPointStrength, g_cvarCycleBStrength, 50), 0,
+                                    100)) /
+                                100.0f;
+    // Reach falloff, in percent of the light's reach: full shadow up to Falloff Start, none from
+    // Falloff End.
+    const float falloffStart = static_cast<float>(std::clamp<int64_t>(
+                                   sideOption(g_cvarFalloffStart, g_cvarCycleBFalloffStart, 50),
+                                   0, 300)) /
+                               100.0f;
+    const float falloffEnd = std::max(falloffStart + 0.01f,
+        static_cast<float>(std::clamp<int64_t>(
+            sideOption(g_cvarFalloffEnd, g_cvarCycleBFalloffEnd, 100), 1, 400)) /
+            100.0f);
     for (int i = 0; i < kMaxPointLights; ++i) {
         if (i < pickCount && pointTraced[i]) {
             std::memcpy(uniforms.point_lights[i], picks[i].position, sizeof(picks[i].position));
             uniforms.point_lights[i][3] = picks[i].reach;
             uniforms.point_params[i][0] = pointStrength;
             uniforms.point_params[i][1] = 1.0f;
+            uniforms.point_params[i][2] = falloffStart;
+            uniforms.point_params[i][3] = falloffEnd;
         }
     }
     uniforms.tint[0] = uniforms.tint[1] = uniforms.tint[2] = 1.0f;
@@ -1528,6 +1553,10 @@ ModResult build_controls_tab(
     add_number(left, "Max Lights", g_cvarMaxPointLights,
         "How many point lights are traced at once. Each one is another full-screen trace.", 0, 2,
         1, nullptr);
+    add_number(left, "Falloff Start", g_cvarFalloffStart,
+        "Shadows are full strength up to this share of a light's reach.", 0, 300, 5, "%");
+    add_number(left, "Falloff End", g_cvarFalloffEnd,
+        "Shadows are gone from this share of a light's reach.", 1, 400, 5, "%");
     add_number(left, "Light Lift", g_cvarPointLift,
         "Moves each light up toward its flame. The game places fire lights inside their "
         "braziers and ovens.",
@@ -1691,6 +1720,7 @@ MOD_EXPORT ModResult mod_initialize(ModError* error) {
         {"preferFront", true, &g_cvarPreferFront},
         {"smoothReach", true, &g_cvarSmoothReach},
         {"gpuTiming", false, &g_cvarGpuTiming},
+        {"cycleBNoFixes", false, &g_cvarCycleBNoFixes},
     };
     for (const auto& opt : boolOptions) {
         result = register_bool_option(opt.name, opt.defaultValue, *opt.handle, error);
@@ -1724,6 +1754,11 @@ MOD_EXPORT ModResult mod_initialize(ModError* error) {
         {"pointIgnoreRadius", 80, &g_cvarPointIgnore},
         {"cycleStart", 0, &g_cvarCycleStart},
         {"cyclePeriod", 5, &g_cvarCyclePeriod},
+        {"pointFalloffStart", 50, &g_cvarFalloffStart},
+        {"pointFalloffEnd", 100, &g_cvarFalloffEnd},
+        {"cycleBStrength", -1, &g_cvarCycleBStrength},
+        {"cycleBFalloffStart", -1, &g_cvarCycleBFalloffStart},
+        {"cycleBFalloffEnd", -1, &g_cvarCycleBFalloffEnd},
         {"debugMode", 0, &g_cvarDebugView},
     };
     for (const auto& opt : intOptions) {
@@ -1806,6 +1841,8 @@ MOD_EXPORT ModResult mod_shutdown(ModError*) {
     g_cvarLightSurvey = g_cvarPointLights = g_cvarPointStrength = g_cvarMaxPointLights = 0;
     g_cvarPointLift = g_cvarPointIgnore = g_cvarPreferFront = g_cvarSmoothReach = 0;
     g_cvarCycleStart = g_cvarCyclePeriod = g_cvarGpuTiming = 0;
+    g_cvarFalloffStart = g_cvarFalloffEnd = g_cvarCycleBNoFixes = 0;
+    g_cvarCycleBStrength = g_cvarCycleBFalloffStart = g_cvarCycleBFalloffEnd = 0;
     g_cycleClockStarted = false;
     g_lastCyclePhase = -2;
     g_timingFrame = 0;

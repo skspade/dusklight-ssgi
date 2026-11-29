@@ -1,6 +1,6 @@
 # Contact Shadows
 
-Mod id `dev.automata.contact_shadows`, version 0.6.0. **Experimental.** Built so far only on the
+Mod id `dev.automata.contact_shadows`, version 0.7.0. **Experimental.** Built so far only on the
 `contact-shadows` branch and tested only on the SteamOS capture setup (v2.0.3, Vulkan, RX 9070 XT).
 
 ## What it does
@@ -81,6 +81,8 @@ composite.
 | `preferFront`, `smoothReach` | on, on | see 0.6.0 |
 | `cycleStart`, `cyclePeriod` | 0, 5 | test cycle, seconds |
 | `gpuTiming` | off | trace timings in the log (needs TimestampQuery) |
+| `pointFalloffStart`, `pointFalloffEnd` | 50, 100 | % of reach: full shadow up to start, none from end |
+| `cycleB*` | -1 / off | test cycle B side; see 0.7.0 |
 
 ## Tuning notes (2026-11-28, 2560×1440)
 
@@ -237,3 +239,11 @@ maxima are logged every 600 frames as `GPU trace ms`.
   reach) and by the 50% strength.
 - **Cost.** About 0.2 ms per point light at 2560×1440 on the RX 9070 XT, so the two-light maximum
   adds about 0.4 ms.
+
+## Tuning round (0.7.0)
+
+- **Falloff options.** The reach falloff is now two options, `pointFalloffStart` and
+  `pointFalloffEnd`, as a percentage of each light's reach (defaults 50 and 100, as before).
+- **Configurable B side.** The test cycle's phases 2 and 4 are now a configurable B side. They use
+  `cycleBStrength`, `cycleBFalloffStart` and `cycleBFalloffEnd` where set (≥ 0), and run without
+  the torch fixes only when `cycleBNoFixes` is on. With none set, B equals A.

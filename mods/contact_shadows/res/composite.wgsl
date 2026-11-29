@@ -27,7 +27,7 @@ struct Uniforms {
     marker_info: array<vec4f, 16>,  // colour rgb, light NDC depth (reversed-Z)
     view_from_world: mat4x4f,       // for point-light directions in the normals' (view) space
     point_lights: array<vec4f, 2>,  // world position, reach in world units (the game's mPow)
-    point_params: array<vec4f, 2>,  // strength, traced (1/0), unused, unused
+    point_params: array<vec4f, 2>,  // strength, traced (1/0), falloff start, falloff end (x reach)
     sun_active: u32,                // 1 = the sun/moon trace ran (screen_shadow is real)
     cycle_marker: u32,              // test cycle phase (debug_mode 5): white squares in the marker bar
     point_pad1: u32,
@@ -180,7 +180,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4f {
         let to_light = light.xyz - world;
         let light_distance = length(to_light);
         let reach = max(light.w, 1.0);
-        let falloff = 1.0 - smoothstep(0.5 * reach, reach, light_distance);
+        let falloff = 1.0 - smoothstep(params.z * reach, params.w * reach, light_distance);
         if falloff <= 0.0 {
             continue;
         }
