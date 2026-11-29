@@ -100,6 +100,23 @@ through off / on / on-B / mask / mask-B, five seconds each, marked by a bar at t
 `tools/steamos/cycle.py <out-dir> <name>` sorts the grabs into `<name>-off.png`, `-on.png` and so
 on. The `cycleB*` settings define side B (see `docs/contact_shadows.md`).
 
+**Cutscenes and close-ups (Capture Pilot).** A headless run has no controller, so a cutscene stops
+at its first text box, and the gameplay camera only shows characters from behind. The test-only
+mod `mods/capture_pilot` presses A on a timer. CI never builds it; build it with
+`tools/steamos/local_build.sh capture_pilot` and copy the `.dusk` into the **test copy** of the mods
+folder, never into `mods-ssgi`. Settings: `pressPeriod` (frames between presses, 0 = off),
+`pressStart` (frames before the first, 300), `pressCount` (presses before it stops, 0 = no limit).
+A limited `pressCount` freezes the cutscene on one text box, so stills with different settings
+show the same shot. Use a DELAY past the last press. Stages that start a cutscene:
+
+| Cutscene | Slot | Stage | `pressCount` → shot (period 60) |
+| :-- | :-- | :-- | :-- |
+| Opening, Rusl and Link at the Faron spring (dusk) | 1 | `F_SP108,1,21,13` | 12 → Link's face, full screen (DELAY 55) |
+| Kakariko reunion with the kids and Renado (day) | 2 | `F_SP109,0,30,-1` | 6 → Talo (DELAY 60); 16 → Renado (DELAY 75) |
+
+The first is the new-game start (`d_s_name.cpp`); the second is the arrival after the Eldin Light
+Spirit (`d_s_play.cpp`, point 30). With frame interpolation on, the pilot's frames are game ticks.
+
 **Motion.** `capture.sh record`, then `tools/steamos/flicker.py <out-dir> <name>`, measures
 shimmer. Compare against a run with the effect off.
 

@@ -262,7 +262,9 @@ Space Shadows" is inert when SSS is off.
 | `twoSidedCasters` | on | render casters with backface culling off (issue 6) |
 | `indoorDisable` | on | disable the shadow MAP indoors (game shadows return); screen-space shadows still run (issue 3) |
 | `perfLog` | off | logs averaged game-thread timings every ~600 frames: whole-frame + scene time, then one line per cascade splitting its replay into setup / J3D-buffer walk / grass (packet list) / finish (resolve) phases with per-run drawn/culled packet counts. The tuning feedback channel - the phase split separates J3D geometry cost, the grass/flower packet list, and fixed pass overhead |
-| `debugView` | 0 | map/coverage/factor visualizations + SSS buffer/edge-mask views |
+| `curvedSurfaces` | on | **Smooth Curved Surfaces** (1.16.0). On tightly curved low-poly surfaces (faces, necks, limbs, round logs) the map ignores occluders within `curvedPush` along the light, and the terminator band widens to ±0.5. Removes the per-triangle shading on faces in cutscenes; see "Smooth Curved Surfaces" below and `docs/research/face-faceting.md` |
+| `curvedPush` | 30 | world units along the light over which a curved surface ignores occluders (0–200). Covers a character's own body, so its self-shadow from the map (a hat brim on the face, an arm on the torso) is gone; casters farther away still shadow it. 30 and 60 looked the same on the test faces |
+| `debugView` | 0 | map/coverage/factor visualizations + SSS buffer/edge-mask views; 16 = Facing, 17 = Curvature (see below) |
 
 Tuning order for acne: with `receiverPlaneBias` on (default) the slope term is exact, so most
 acne is already handled — leave `bias`/`slopeBias` low and only raise `normalOffset` slightly
@@ -490,6 +492,43 @@ mode readable directly: follow a red region into a green one, and the transition
 brightness throughout. Anywhere it *dims* in between, the two terms are failing to hand over and
 that dip is a visible bright artifact in the real frame. That is exactly how 8.12 was found.
 
+### Smooth Curved Surfaces (1.16.0)
+
+The game's characters are low-poly: a face is a few dozen flat triangles with smooth vertex normals.
+The game lights them per vertex and blends the colours, so they look smooth. This composite shades
+per pixel, and in a cutscene close-up that exposes the triangles in two ways (measured on Renado in
+the Kakariko reunion; `docs/research/face-faceting.md`):
+
+- **The map sees the polygons.** Near the terminator each triangle shadows itself or not depending
+  on its own tilt, so the face breaks into lit and shadowed triangles. No bias setting fixes it: a
+  60-unit constant bias still left lit triangles.
+- **`n·L` is linear across each triangle**, because the normal is interpolated linearly. With the
+  default ±0.1 band, the terminator is a straight edge through each big triangle.
+
+Each alone was not enough: a ±0.5 band alone, or a large bias alone, still showed triangles. Both
+together gave a smooth face. Applied everywhere they would detach and soften every world shadow, so
+they act only where `curvature_mask` (in `shadow.wgsl`) reads a tightly curved surface:
+
+- **Curvature, not the smooth-versus-face-normal angle.** The change of the smooth normal over about
+  4 world units, divided by the distance: about 0 at radii above 250 units, 1 below 50. The angle
+  between the smooth and the face normal restarts at every triangle edge, so a mask built on it
+  would redraw the edges it is meant to remove. Curvature changes gently from triangle to triangle.
+- **Hard creases are excluded.** A plank edge changes the normal as fast as a curve, but there the
+  smooth normal equals the face normal. The mask also requires the two to differ by 2–4.5°, taken
+  as the largest difference over the sample points. In Ordon this removed almost nothing: the
+  fences, walls and trunks there are round logs, which really are curved low-poly surfaces.
+- **The receiver moves toward the light** by `curved × curvedPush` (`cascade_occlusion`'s `push`),
+  and the band becomes `mix(band, 0.5, curved)`.
+
+**Cost.** On curved surfaces a character's own map self-shadow is gone: a hat brim on the face, an
+arm on the torso, Link's back when he is back-lit. The `n·L` term still darkens the side turned
+away from the sun. Cast shadows from anything farther away (buildings, trees, other characters)
+are unchanged. Ordon Village at 5 pm changed 0.9% of pixels by more than 10/255, almost all of it
+on Link and on swinging lanterns.
+
+**Debug views.** 16 (**Facing**): red = the raw map comparison, green = the triangle's face-normal
+`n·L` ×4, blue = the smooth normal's ×4. 17 (**Curvature**): the mask, white = treated as curved.
+
 ### Normal Smoothing: removed
 
 There was a `normalSmooth` setting and a `normal_smooth.wgsl` bilateral blur. Both are gone
@@ -532,7 +571,12 @@ has confirmed it resolved. No single commit is attributable, because they were v
 | `aa2c723` | **receiver-plane fractional-bias cap** (§8.8) — the strongest single candidate and the only one that was arithmetic rather than inference: the term was contributing several hundred world units of flat bias against a ~150-unit-tall character |
 | `b426c4d` | the additive term combine (§8.12) — also fixed a separate terminator glint |
 
-**If it ever regresses, §8.8 is the first place to look**, and Debug View 15 (**Shadow Terms**) is
+**3. Faceted faces in cutscenes — fixed by Smooth Curved Surfaces (1.16.0).** Reported after the
+v2.0.3 port: faces in cutscenes looked like separately shaded triangles. It is not the normals
+(view 13 is smooth), not frame interpolation, and not a bias setting. See "Smooth Curved Surfaces"
+above and `docs/research/face-faceting.md`.
+
+**If item 2 ever regresses, §8.8 is the first place to look**, and Debug View 15 (**Shadow Terms**) is
 still the view that separates a missing occluder from a misread `n·L` — they have identical
 symptoms otherwise, and Shadow Factor alone cannot tell them apart.
 

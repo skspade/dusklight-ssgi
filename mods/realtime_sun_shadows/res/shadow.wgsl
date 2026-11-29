@@ -653,14 +653,19 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4f {
         }
 
         let push = curved * uniforms.curved_push;
+        // The slope/plane bias exists to stop a surface shadowing ITSELF. On a curved surface the
+        // push above already ignores the surface itself, so the bias is faded out there. It has to
+        // be: it is built from the depth-derived face normal, and where a decal layer (eyes,
+        // eyebrows) z-fights with the face that normal is noise, which stippled whole triangles.
+        let bias_gate = light_facing * (1.0 - curved);
         if sel.valid {
-            occlusion = cascade_occlusion(selected, world, n, n_geom, ndl, tan_t, light_facing, push);
+            occlusion = cascade_occlusion(selected, world, n, n_geom, ndl, tan_t, bias_gate, push);
             let blend_start = 1.0 - uniforms.blend_frac;
             if sel.fit > blend_start && selected + 1u < count {
                 let t = saturate((sel.fit - blend_start) / uniforms.blend_frac);
                 occlusion = mix(
                     occlusion,
-                    cascade_occlusion(selected + 1u, world, n, n_geom, ndl, tan_t, light_facing, push),
+                    cascade_occlusion(selected + 1u, world, n, n_geom, ndl, tan_t, bias_gate, push),
                     t);
             } else if uniforms.edge_fade != 0.0 && selected + 1u >= count && sel.fit > blend_start {
                 // Outermost cascade: no farther cascade to hand off to, so its box edge is a
@@ -676,7 +681,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4f {
         // (an empty map compares as fully lit); max() keeps whichever term is darker.
         var link_occlusion = 0.0;
         if uniforms.link_enabled != 0.0 {
-            link_occlusion = cascade_occlusion(3u, world, n, n_geom, ndl, tan_t, light_facing, push);
+            link_occlusion = cascade_occlusion(3u, world, n, n_geom, ndl, tan_t, bias_gate, push);
             occlusion = max(occlusion, link_occlusion);
         }
 
