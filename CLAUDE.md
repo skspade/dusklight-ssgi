@@ -21,6 +21,13 @@ Other docs: `docs/README.md` (index), `docs/editing-options.md` (defaults, hidin
 `docs/mod-api-notes.md` (API pitfalls, crash symbolization), `docs/normal_buffer_portability.md`
 and `docs/authored_normals.md` (the normal buffer), `docs/japanese-naming.md` (game identifiers).
 
+## On the SteamOS gaming PC
+
+If the session runs on the SteamOS machine (`/home/deck`), read `docs/steamos-dev-loop.md` first. It
+covers the two Steam entries (test builds go in the **Dusklight SSGI** entry's `mods-ssgi` folder),
+the push → CI → `tools/steamos/ci.sh` → `capture.sh` → `install.sh` loop, the config-name escaping,
+and the capture gotchas.
+
 ## Working with the maintainer
 
 - The maintainer usually does not build locally. The loop is: commit and push to the session's
