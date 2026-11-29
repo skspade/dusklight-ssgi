@@ -44,12 +44,15 @@ Good for testing on this machine; releases still come from CI (all platforms, me
    ~/Projects/ssilvb-phase2/venv/bin/python -I tools/steamos/wgsl_validate.py mods/<mod>/res/*.wgsl
    ```
    This uses naga through wgpu on the local GPU. CI does not validate WGSL for most mods.
-3. **Push.** The stored GitHub token has no `workflow` scope, so a push that edits
+3. **Push.** The GitHub token is stored in `~/.config/dusklight-mods/github-token` (mode 600, a
+   fine-grained token for this repo only). The repo's git config has a credential helper for
+   `https://github.com` that reads it, so `git push` works from every worktree, and `env.sh` points
+   `GH_TOKEN_FILE` at it. If it expires, replace the file. The token has no `workflow` scope, so a push that edits
    `.github/workflows/*` is rejected. Add a mod to the main `Build` through `CMakeLists.txt`
    instead.
 4. **Fetch the build:**
    ```
-   GH_TOKEN_FILE=<token file> tools/steamos/ci.sh
+   tools/steamos/ci.sh
    ```
    It waits for the branch's newest `Build` run and prints the folder of `.dusk` files. The run
    builds against SDK v2.0.0, but the game headers the game-linked mods use are byte-identical in

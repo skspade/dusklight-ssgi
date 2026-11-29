@@ -6,7 +6,7 @@
 : "${USER_DIR:=$HOME/.local/share/TwilitRealm/Dusklight}"        # the real config.json lives here
 : "${SSGI_MODS:=$GAME_DIR/mods-ssgi}"                            # the "Dusklight SSGI" Steam entry
 : "${GH_REPO:=skspade/dusklight-ssgi}"
-: "${GH_TOKEN_FILE:=}"                                           # file holding a GitHub token (CI downloads)
+: "${GH_TOKEN_FILE:=$HOME/.config/dusklight-mods/github-token}" # GitHub token (CI downloads; git push uses it too)
 : "${PYTHON:=$WORK_DIR/venv/bin/python}"                         # venv with numpy, Pillow, wgpu
 APP="${APP:-$GAME_DIR/Dusklight.AppImage}"
 DISC="${DISC:-$(ls "$GAME_DIR"/*.wbfs "$GAME_DIR"/*.iso 2>/dev/null | head -1)}"
