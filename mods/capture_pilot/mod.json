@@ -1,0 +1,7 @@
+{
+  "id": "dev.automata.capture_pilot",
+  "name": "[TEST] Capture Pilot",
+  "version": "0.1.0",
+  "author": "automata.",
+  "description": "Test-only helper for headless captures: presses A at a fixed period so cutscenes advance through their dialogue without a controller. Never install it for play."
+}
