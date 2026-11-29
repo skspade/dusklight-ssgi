@@ -1363,18 +1363,18 @@ void on_scene_after_opaque(ModContext*, const GfxStageContext* stageCtx, void*) 
     std::memcpy(
         uniforms.view_from_world, camera.view_from_world, sizeof(uniforms.view_from_world));
     const float pointStrength = static_cast<float>(std::clamp<int64_t>(
-                                    sideOption(g_cvarPointStrength, g_cvarCycleBStrength, 50), 0,
+                                    sideOption(g_cvarPointStrength, g_cvarCycleBStrength, 65), 0,
                                     100)) /
                                 100.0f;
     // Reach falloff, in percent of the light's reach: full shadow up to Falloff Start, none from
     // Falloff End.
     const float falloffStart = static_cast<float>(std::clamp<int64_t>(
-                                   sideOption(g_cvarFalloffStart, g_cvarCycleBFalloffStart, 50),
+                                   sideOption(g_cvarFalloffStart, g_cvarCycleBFalloffStart, 60),
                                    0, 300)) /
                                100.0f;
     const float falloffEnd = std::max(falloffStart + 0.01f,
         static_cast<float>(std::clamp<int64_t>(
-            sideOption(g_cvarFalloffEnd, g_cvarCycleBFalloffEnd, 100), 1, 400)) /
+            sideOption(g_cvarFalloffEnd, g_cvarCycleBFalloffEnd, 130), 1, 400)) /
             100.0f);
     for (int i = 0; i < kMaxPointLights; ++i) {
         if (i < pickCount && pointTraced[i]) {
@@ -1748,14 +1748,14 @@ MOD_EXPORT ModResult mod_initialize(ModError* error) {
         {"skyTint", 0, &g_cvarTint},
         {"terminatorSoftness", 20, &g_cvarTerminator},
         {"daytimeOverride", -1, &g_cvarDaytimeOverride},
-        {"pointStrength", 50, &g_cvarPointStrength},
+        {"pointStrength", 65, &g_cvarPointStrength},
         {"maxPointLights", 2, &g_cvarMaxPointLights},
         {"pointLift", 40, &g_cvarPointLift},
         {"pointIgnoreRadius", 80, &g_cvarPointIgnore},
         {"cycleStart", 0, &g_cvarCycleStart},
         {"cyclePeriod", 5, &g_cvarCyclePeriod},
-        {"pointFalloffStart", 50, &g_cvarFalloffStart},
-        {"pointFalloffEnd", 100, &g_cvarFalloffEnd},
+        {"pointFalloffStart", 60, &g_cvarFalloffStart},
+        {"pointFalloffEnd", 130, &g_cvarFalloffEnd},
         {"cycleBStrength", -1, &g_cvarCycleBStrength},
         {"cycleBFalloffStart", -1, &g_cvarCycleBFalloffStart},
         {"cycleBFalloffEnd", -1, &g_cvarCycleBFalloffEnd},

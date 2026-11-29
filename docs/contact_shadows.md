@@ -75,13 +75,13 @@ composite.
 | `debugMode` | 0 | 1 = Shadow Mask, 2 = Edge Mask, 3 = Raw Trace, 4 = Light Markers |
 | `lightSurvey` | off | log the game's point lights on every room or light-set change |
 | `pointLights` | on | trace the nearest torches, fires and lit lantern |
-| `pointStrength` | 50 % | darkening of a fully shadowed pixel near a point light |
+| `pointStrength` | 65 % | darkening of a fully shadowed pixel near a point light |
 | `maxPointLights` | 2 | 0–2 point traces per frame |
 | `pointLift`, `pointIgnoreRadius` | 40, 80 | world units; see 0.6.0 |
 | `preferFront`, `smoothReach` | on, on | see 0.6.0 |
 | `cycleStart`, `cyclePeriod` | 0, 5 | test cycle, seconds |
 | `gpuTiming` | off | trace timings in the log (needs TimestampQuery) |
-| `pointFalloffStart`, `pointFalloffEnd` | 50, 100 | % of reach: full shadow up to start, none from end |
+| `pointFalloffStart`, `pointFalloffEnd` | 60, 130 | % of reach: full shadow up to start, none from end |
 | `cycleB*` | -1 / off | test cycle B side; see 0.7.0 |
 
 ## Tuning notes (2026-11-28, 2560×1440)
@@ -247,3 +247,24 @@ maxima are logged every 600 frames as `GPU trace ms`.
 - **Configurable B side.** The test cycle's phases 2 and 4 are now a configurable B side. They use
   `cycleBStrength`, `cycleBFalloffStart` and `cycleBFalloffEnd` where set (≥ 0), and run without
   the torch fixes only when `cycleBNoFixes` is on. With none set, B equals A.
+
+### Tuning results
+
+Two test-cycle sessions per room, 2026-11-28. The table shows the share of the frame darkened by
+more than 10% against the off phase.
+
+| Setting (strength, falloff start–end) | Link's House | Forest Temple |
+| :-- | :-- | :-- |
+| 50%, 50–100% (0.6.0) | 4.3% | 2.7% |
+| 65%, 60–130% (new default) | 4.2% | 1.3%* |
+| 80%, 75–150% | 7.1–7.3% | 3.0–3.2% |
+
+\* Wolf Link sat facing the camera in that phase, so the frames differ in pose.
+
+- **80%, 75–150%.** Adds the ladder's shadow across the rug and deeper shelf shadows, but blots
+  Midna's hair and the wolf's flank black. It also reaches the pillars on the right of the Forest
+  Temple entrance, where thin streaks appear on their silhouettes.
+- **65%, 60–130%.** Keeps most of the gain at a softer level.
+- **Ignore Edge Pixels** does not remove the pillar streaks.
+- **What remains.** Forest Temple torches mostly shadow the character standing between them and
+  the camera. A light-falloff tweak cannot change that.
