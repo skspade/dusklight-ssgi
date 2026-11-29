@@ -27,7 +27,7 @@ these mods use it, and the rules that have caused silent failures.
 | :-- | :-- |
 | `unreleased/` | Docs for the four mods that are not built or released (SSILVB, Realtime Sun Shadows, Celestial Orbit, Effect Remover). **Possibly out of date.** Start at `unreleased/README.md`. |
 | `historical/` | Retired designs (the Depth to Normal provider). Kept for their reasoning. |
-| `research/` | Research notes for features not yet built. `steam-controller-glyphs.md`: showing Steam Controller button glyphs in the HUD and text prompts. |
+| `research/` | Research notes and investigations. `steam-controller-glyphs.md`: showing Steam Controller button glyphs in the HUD and text prompts. `face-faceting.md`: why faces looked faceted in cutscenes with Realtime Sun Shadows, and the Smooth Curved Surfaces fix. |
 
 ## Elsewhere
 
