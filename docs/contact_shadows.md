@@ -335,3 +335,46 @@ shadow across a path. With `longShadows` on (default), the sun gets a second tra
   drops it with `cycleBNoLong`.
 - **Limits.** Off-screen objects still cast nothing. Thin casters can drop out of the 1/4-res
   depth, but the contact trace keeps them at contact.
+
+### Long-shadow results (2026-11-28, builds 2f23611 and f4aea92)
+
+- **Cost** (profiling host, 2560×1440): contact sun trace 0.19 ms, long trace 0.017–0.021 ms.
+- **Ordon at 5 pm.** The right fence throws a long shadow across the ground, and Link's long
+  shadow falls the same way as the game's own shadow of him. The share of the frame darkened by
+  more than 10% rises from 6.1% to 8.9%.
+- **Ordon at a forced noon.** The left fence casts a longer shadow on the ground below it. The
+  share rises from 10.3% to 13.9%.
+- **Stripes (fixed in 0.9.1).** The first build striped the mid-distance field, because grazing
+  ground at 1/4 resolution shadowed itself. The long trace now has its own receiver bias
+  (`longBias`, 30%) and skips edge pixels (`longIgnoreEdges`). After that, the field darkens 0.78%
+  with long shadows on against 0.82% off.
+
+## Motion check (2026-11-28, 0.9.1)
+
+Each clip is 20 s at 15 fps (1280×720), recorded while the camera settles and Link walks after
+the save loads. A *flicker event* is a pixel that changes by more than 0.1 one way and then back
+over three frames. A smooth edge crossing a pixel does not count, shimmer does.
+
+| Scene | Composite, effect on | Composite, effect off |
+| :-- | :-- | :-- |
+| Ordon Village | 0.01207 events per pixel-frame | 0.01203 |
+| Link's House | 0.00682 | 0.00694 |
+
+- **No measurable shimmer added.** The scene's own flicker (grass and foliage aliasing) dominates.
+- **Shadow Mask view.** Ordon's mask flickers 0.0097 per pixel-frame, spread thinly over the grass.
+  The Forest Temple mask flickers on wolf Link's animated body only.
+- **Torch picks are stable.** No pick set changed during any clip.
+
+## Environment probe (SSILVB), evaluated 2026-11-28
+
+`mod.dev_automata_ssilvb.envProbe` is off in the installed setup. Turned on, it raises mean
+brightness:
+
+| Scene | 30% | 100% |
+| :-- | :-- | :-- |
+| Ordon Village | +9% | +17% |
+| Link's House | +9% | +18% |
+| Forest Temple | | +13% |
+
+It reads as an exposure lift. The game bakes its own ambient light and the bounce runs at 1000%,
+so the probe's sky ambient is added on top. It stays off.
