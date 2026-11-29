@@ -616,6 +616,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4f {
         // light_facing) is 1 on the dark side, 0 on the lit side. max() means already-cast-
         // shadowed pixels don't darken further; only the leaking back-faces get corrected.
         var map_occlusion = occlusion;  // before the attached term, for debug view 15
+        let raw_map = occlusion;        // never weighted, for debug view 16
         if uniforms.attached_shadows != 0.0 {
             // Weight the MAP by how much the surface actually faces the light, then ADD the n.L
             // term. These are two INDEPENDENT ways of not receiving sun - something stands in the
@@ -681,6 +682,16 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4f {
         // A bright patch that should be dark is black here, and the channel that SHOULD have been
         // lit tells you which half of the model to fix: black on a back-facing surface means n.L
         // read it as sun-facing; red-free black on a surface behind a caster means the map missed.
+        // 16 = facing: RED = the raw map comparison (before any light-facing weight), GREEN =
+        // how far the TRIANGLE's face normal turns toward the light (n_geom.L x4), BLUE = the
+        // same for the smooth shading normal (n.L x4). Separates per-triangle map artifacts by
+        // the triangle's own orientation (docs/research/face-faceting.md).
+        if uniforms.debug_mode == 16u {
+            let light_dir = vec3f(
+                uniforms.light_dir_world_x, uniforms.light_dir_world_y, uniforms.light_dir_world_z);
+            return vec4f(saturate(raw_map), saturate(dot(n_geom, light_dir) * 4.0),
+                saturate(ndl * 4.0), 1.0);
+        }
         if uniforms.debug_mode == 15u {
             return vec4f(saturate(map_occlusion), saturate(1.0 - light_facing), 0.0, 1.0);
         }

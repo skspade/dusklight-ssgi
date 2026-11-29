@@ -532,7 +532,7 @@ bool get_bool_option(ConfigVarHandle handle, bool fallback) {
 }
 
 int64_t get_debug_mode() {
-    return std::clamp<int64_t>(get_int_option(g_cvarDebugView, 0), 0, 15);
+    return std::clamp<int64_t>(get_int_option(g_cvarDebugView, 0), 0, 16);
 }
 
 bool matrix_ready(const Mtx m) {
@@ -2974,8 +2974,8 @@ ModResult build_controls_tab(
     static const char* kDebugOptions[] = {"Off", "Shadow Map", "Shadow Factor", "Occlusion",
         "Light UV", "Compare Sign", "Depth Values", "Receiver Range", "Bounds", "Light View",
         "Camera Replay", "Screen Shadows", "SSS Edge Mask", "Receiver Normal", "Cascades",
-        "Shadow Terms"};
-    add_select(left, "Debug View", g_cvarDebugView, kDebugOptions, 16,
+        "Shadow Terms", "Facing"};
+    add_select(left, "Debug View", g_cvarDebugView, kDebugOptions, 17,
         "Shadow Map: the cascade depth buffers tiled 2x2 (near / mid / far / Link)<br/>"
         "Shadow Factor: final darkening term<br/>Occlusion: map comparison result<br/>Light "
         "UV: receiver projection coverage in the selected cascade<br/>Compare Sign: current "
