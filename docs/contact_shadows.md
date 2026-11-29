@@ -1,6 +1,6 @@
 # Contact Shadows
 
-Mod id `dev.automata.contact_shadows`, version 0.5.0. **Experimental.** Built so far only on the
+Mod id `dev.automata.contact_shadows`, version 0.6.0. **Experimental.** Built so far only on the
 `contact-shadows` branch and tested only on the SteamOS capture setup (v2.0.3, Vulkan, RX 9070 XT).
 
 ## What it does
@@ -77,6 +77,10 @@ composite.
 | `pointLights` | on | trace the nearest torches, fires and lit lantern |
 | `pointStrength` | 50 % | darkening of a fully shadowed pixel near a point light |
 | `maxPointLights` | 2 | 0–2 point traces per frame |
+| `pointLift`, `pointIgnoreRadius` | 40, 80 | world units; see 0.6.0 |
+| `preferFront`, `smoothReach` | on, on | see 0.6.0 |
+| `cycleStart`, `cyclePeriod` | 0, 5 | test cycle, seconds |
+| `gpuTiming` | off | trace timings in the log (needs TimestampQuery) |
 
 ## Tuning notes (2026-11-28, 2560×1440)
 
@@ -181,3 +185,37 @@ Ideas not yet tried:
 - Prefer lights in front of the camera.
 - Ignore occluders within a radius of the light, so the fixture does not cast.
 - Smooth `mPow` over time.
+
+## Torch fixes, test cycle and GPU timing (0.6.0)
+
+These are the four fixes from the first point-light results. Each has an option, and the test
+cycle turns all four off in its phases 2 and 4.
+
+1. **Light Lift** (`pointLift`, 40). Raises each light toward its flame.
+2. **Ignore Radius** (`pointIgnoreRadius`, 80 world units). Bend samples closer to the light than
+   this radius, projected to pixels at the light's distance, store a depth that can never match.
+   This stops the fixture from casting. The sun passes 0, so its trace is unchanged. This is the
+   one change to Bend's algorithm, and it is noted in the shader header.
+3. **Prefer Lights In View** (`preferFront`). Skips lights whose whole reach is behind the camera
+   and multiplies the score by 1.5 for lights behind it.
+4. **Smooth Flicker** (`smoothReach`). Applies a per-light exponential moving average to `mPow`
+   (α 0.05 per frame, 16-entry cache keyed by the light pointer). It reseeds when a light was
+   unseen for more than two frames.
+
+**Test cycle.** Set `cycleStart` (seconds, 0 = off) and `cyclePeriod` (5). After the start, the
+mod steps through five phases on its own clock, starting from the first 3D frame:
+
+| Phase | Shows |
+| :-- | :-- |
+| 0 | off |
+| 1 | on |
+| 2 | on, fixes off |
+| 3 | Shadow Mask |
+| 4 | Shadow Mask, fixes off |
+
+Phases 1 to 4 draw that many 12 px black squares at the top centre, so a captured frame shows
+which phase it is. Each phase change is logged.
+
+**GPU Timing** (`gpuTiming`). On a device with `TimestampQuery` (the profiling host), every 30th
+frame each trace pass is timestamped and read back on the next timed frame. The averages and
+maxima are logged every 600 frames as `GPU trace ms`.

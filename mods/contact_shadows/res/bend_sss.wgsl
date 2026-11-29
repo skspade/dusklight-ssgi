@@ -20,6 +20,8 @@
 //    HARD_SHADOW_SAMPLES 4, FADE_OUT_SAMPLES 8, and the recommended defaults are hardcoded
 //    (BilinearSamplingOffsetMode = false, UsePrecisionOffset = false).
 //  - Reversed-Z is baked in: near depth = 1, far/sky depth = 0.
+//  - Contact Shadows (2026): samples within ignore_light_px of a point light cast nothing, so a
+//    flame's own brazier or oven does not shadow the room. 0 for the sun (unchanged trace).
 //
 // Output: single-channel visibility, 1 = fully lit, 0 = fully shadowed.
 
@@ -52,6 +54,10 @@ struct SssUniforms {
     camera_eye_y: f32,
     camera_eye_z: f32,
     length_ramp_enabled: f32, // 1 = ramp the shadow length by receiver camera distance
+    ignore_light_px: f32,     // samples nearer the light than this (pixels) cast nothing
+    pad0: f32,
+    pad1: f32,
+    pad2: f32,
 }
 
 @group(0) @binding(0) var scene_depth: texture_2d<f32>;
@@ -197,6 +203,12 @@ fn cs_main(
             // Extended reads for pixels near the light can overshoot the light coordinate;
             // ignore those samples.
             stored_depth = select(1e10, stored_depth, sample_distance[i] > 0.0);
+        }
+        // Contact Shadows addition: a point light's fixture (the brazier or oven around the
+        // flame) must not cast, so samples within ignore_light_px of the light store a depth
+        // that can never match a receiver. 0 for the sun.
+        if sample_distance[i] < uniforms.ignore_light_px {
+            stored_depth = 1e10;
         }
         depth_data[i * WAVE_SIZE + thread_id] = stored_depth;
     }

@@ -29,7 +29,7 @@ struct Uniforms {
     point_lights: array<vec4f, 2>,  // world position, reach in world units (the game's mPow)
     point_params: array<vec4f, 2>,  // strength, traced (1/0), unused, unused
     sun_active: u32,                // 1 = the sun/moon trace ran (screen_shadow is real)
-    point_pad0: u32,
+    cycle_marker: u32,              // test cycle phase: that many black squares at the top centre
     point_pad1: u32,
     point_pad2: u32,
 }
@@ -100,8 +100,25 @@ fn load_visibility(index: u32, uv: vec2f) -> f32 {
     return textureLoad(point_shadow1, texel_at(uv, vec2i(textureDimensions(point_shadow1))), 0).r;
 }
 
+// Test cycle marker: `cycle_marker` 12-pixel squares in a row at the top centre of the frame.
+fn in_cycle_marker(uv: vec2f) -> bool {
+    if uniforms.cycle_marker == 0u {
+        return false;
+    }
+    let size = vec2f(textureDimensions(scene_depth));
+    let p = uv * size - vec2f(size.x * 0.5 - 60.0, 6.0);
+    if p.y < 0.0 || p.y >= 12.0 || p.x < 0.0 {
+        return false;
+    }
+    let cell = u32(p.x / 24.0);
+    return cell < uniforms.cycle_marker && (p.x - f32(cell) * 24.0) < 12.0;
+}
+
 @fragment
 fn fs_main(in: VertexOutput) -> @location(0) vec4f {
+    if in_cycle_marker(in.uv) {
+        return vec4f(0.0, 0.0, 0.0, 1.0);
+    }
     if uniforms.debug_mode == 4u {
         return light_markers(in.uv);
     }

@@ -32,6 +32,8 @@
 #include "mods/svc/ui.h"
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdint>
@@ -77,6 +79,13 @@ ConfigVarHandle g_cvarLightSurvey = 0;
 ConfigVarHandle g_cvarPointLights = 0;
 ConfigVarHandle g_cvarPointStrength = 0;
 ConfigVarHandle g_cvarMaxPointLights = 0;
+ConfigVarHandle g_cvarPointLift = 0;
+ConfigVarHandle g_cvarPointIgnore = 0;
+ConfigVarHandle g_cvarPreferFront = 0;
+ConfigVarHandle g_cvarSmoothReach = 0;
+ConfigVarHandle g_cvarCycleStart = 0;
+ConfigVarHandle g_cvarCyclePeriod = 0;
+ConfigVarHandle g_cvarGpuTiming = 0;
 ConfigVarHandle g_cvarDebugView = 0;
 
 GfxComputeTypeHandle g_computeType = 0;
@@ -121,6 +130,10 @@ std::vector<RetiredTarget> g_retiredTargets;
 bool g_loggedIndoor = false;
 bool g_lastIndoor = false;
 uint64_t g_frameCount = 0;
+std::chrono::steady_clock::time_point g_cycleClock{};
+bool g_cycleClockStarted = false;
+int g_lastCyclePhase = -2;
+uint64_t g_timingFrame = 0;
 int g_lastLightKind = -1;  // -1 = none logged yet, 0 = sun, 1 = moon
 float g_lastLightCoordinate[4] = {};  // Bend light coordinate of the last trace, for the log
 
@@ -142,8 +155,10 @@ struct SssUniforms {
     float world_from_proj[16];  // scene depth unproject, for the receiver's camera distance
     float camera_eye[3];
     float length_ramp_enabled;  // 1 = ramp the shadow length by receiver camera distance
+    float ignore_light_px;      // samples nearer the light than this (pixels) cast nothing
+    float pad[3];
 };
-static_assert(sizeof(SssUniforms) == 144);
+static_assert(sizeof(SssUniforms) == 160);
 static_assert(sizeof(SssUniforms) % 16 == 0);
 
 // Mirror of the WGSL Uniforms struct in res/composite.wgsl.
@@ -169,7 +184,8 @@ struct CompositeUniforms {
     float point_lights[kMaxPointLights][4];  // world position, reach (the game's mPow)
     float point_params[kMaxPointLights][4];  // strength, traced (1/0), unused, unused
     uint32_t sun_active;                     // 1 = the sun/moon trace ran this frame
-    uint32_t point_pad[3];
+    uint32_t cycle_marker;  // test cycle: squares drawn at the top centre to identify the phase
+    uint32_t point_pad[2];
 };
 static_assert(sizeof(CompositeUniforms) == 800);
 static_assert(sizeof(CompositeUniforms) % 16 == 0);
@@ -181,7 +197,9 @@ struct ComputePayload {
     uint32_t dispatchCount;       // <= 8 (Bend::DispatchList capacity)
     uint32_t uniformOffsets[8];   // one uniform slot per dispatch
     uint32_t workgroupsYZ[8][2];  // dispatch X is always the 64-group wavefront dimension
+    uint32_t timedSlot;           // GPU timing: query slot (target index), or kNotTimed
 };
+constexpr uint32_t kNotTimed = 0xFFFFFFFFu;
 static_assert(sizeof(ComputePayload) <= GFX_INLINE_DRAW_PAYLOAD_SIZE);
 static_assert(std::is_trivially_copyable_v<ComputePayload>);
 
@@ -520,6 +538,110 @@ bool ensure_target(int index, uint32_t width, uint32_t height) {
 
 // The Bend trace: one dispatch per quadrant rectangle from BuildDispatchList, all sharing the depth
 // snapshot and the output.
+// ---- GPU timing (diagnostic) ---------------------------------------------------------------------
+// With GPU Timing on and a device that has TimestampQuery (the profiling host), every 30th frame
+// each trace pass is timestamped. The pair is resolved and copied to a per-slot readback buffer,
+// which is mapped on the next timed frame (by then long finished) and averaged into atomics the
+// game thread logs. Render worker only, except the atomics.
+
+WGPUQuerySet g_queries = nullptr;
+WGPUBuffer g_resolveBuffer = nullptr;  // kTargetCount x 256 bytes (resolve offsets are 256-aligned)
+WGPUBuffer g_readback[kTargetCount] = {};
+bool g_readbackPending[kTargetCount] = {};
+std::atomic<uint64_t> g_timeSumNs[kTargetCount];
+std::atomic<uint64_t> g_timeMaxNs[kTargetCount];
+std::atomic<uint32_t> g_timeCount[kTargetCount];
+
+WGPUBuffer create_buffer(uint64_t size, WGPUBufferUsage usage) {
+    WGPUBufferDescriptor desc = WGPU_BUFFER_DESCRIPTOR_INIT;
+    desc.size = size;
+    desc.usage = usage;
+    return wgpuDeviceCreateBuffer(g_deviceInfo.device, &desc);
+}
+
+void init_timing() {
+    if (g_deviceInfo.instance == nullptr ||
+        !wgpuDeviceHasFeature(g_deviceInfo.device, WGPUFeatureName_TimestampQuery))
+    {
+        svc_log->info(mod_ctx, "GPU timing unavailable (no TimestampQuery on this device)");
+        return;
+    }
+    WGPUQuerySetDescriptor desc = WGPU_QUERY_SET_DESCRIPTOR_INIT;
+    desc.type = WGPUQueryType_Timestamp;
+    desc.count = 2 * kTargetCount;
+    g_queries = wgpuDeviceCreateQuerySet(g_deviceInfo.device, &desc);
+    g_resolveBuffer = create_buffer(
+        256u * kTargetCount, WGPUBufferUsage_QueryResolve | WGPUBufferUsage_CopySrc);
+    for (auto& buffer : g_readback) {
+        buffer = create_buffer(16, WGPUBufferUsage_MapRead | WGPUBufferUsage_CopyDst);
+    }
+    svc_log->info(mod_ctx, g_queries != nullptr ? "GPU timing available" : "GPU timing failed");
+}
+
+// Reads the previous timed frame's pair for this slot. Its copy was submitted frames ago.
+void drain_timing(uint32_t slot) {
+    if (!g_readbackPending[slot] || g_readback[slot] == nullptr) {
+        return;
+    }
+    g_readbackPending[slot] = false;
+    bool mapped = false;
+    WGPUBufferMapCallbackInfo cb = WGPU_BUFFER_MAP_CALLBACK_INFO_INIT;
+    cb.mode = WGPUCallbackMode_WaitAnyOnly;
+    cb.userdata1 = &mapped;
+    cb.callback = [](WGPUMapAsyncStatus status, WGPUStringView, void* data, void*) {
+        *static_cast<bool*>(data) = status == WGPUMapAsyncStatus_Success;
+    };
+    WGPUFutureWaitInfo wait = WGPU_FUTURE_WAIT_INFO_INIT;
+    wait.future = wgpuBufferMapAsync(g_readback[slot], WGPUMapMode_Read, 0, 16, cb);
+    if (wgpuInstanceWaitAny(g_deviceInfo.instance, 1, &wait, UINT64_MAX) !=
+            WGPUWaitStatus_Success ||
+        !mapped)
+    {
+        return;
+    }
+    uint64_t times[2] = {};
+    if (const void* bytes = wgpuBufferGetConstMappedRange(g_readback[slot], 0, 16)) {
+        std::memcpy(times, bytes, sizeof(times));
+    }
+    wgpuBufferUnmap(g_readback[slot]);
+    if (times[1] > times[0] && times[1] - times[0] < 1000000000ull) {
+        const uint64_t ns = times[1] - times[0];
+        g_timeSumNs[slot].fetch_add(ns, std::memory_order_relaxed);
+        g_timeCount[slot].fetch_add(1, std::memory_order_relaxed);
+        uint64_t previous = g_timeMaxNs[slot].load(std::memory_order_relaxed);
+        while (ns > previous &&
+               !g_timeMaxNs[slot].compare_exchange_weak(previous, ns, std::memory_order_relaxed))
+        {
+        }
+    }
+}
+
+// Game thread: log the averages every 600 frames when there are samples.
+void log_timing(uint64_t frame) {
+    if (frame % 600 != 0) {
+        return;
+    }
+    char msg[256];
+    int length = std::snprintf(msg, sizeof(msg), "GPU trace ms (avg/max/samples):");
+    bool any = false;
+    static const char* kNames[kTargetCount] = {"sun", "point0", "point1"};
+    for (int i = 0; i < kTargetCount && length > 0 && length < static_cast<int>(sizeof(msg)); ++i) {
+        const uint32_t count = g_timeCount[i].exchange(0, std::memory_order_relaxed);
+        const uint64_t sum = g_timeSumNs[i].exchange(0, std::memory_order_relaxed);
+        const uint64_t max = g_timeMaxNs[i].exchange(0, std::memory_order_relaxed);
+        if (count == 0) {
+            continue;
+        }
+        any = true;
+        length += std::snprintf(msg + length, sizeof(msg) - static_cast<size_t>(length),
+            " %s %.3f/%.3f/%u", kNames[i], static_cast<double>(sum) / count * 1.0e-6,
+            static_cast<double>(max) * 1.0e-6, count);
+    }
+    if (any) {
+        svc_log->info(mod_ctx, msg);
+    }
+}
+
 void on_compute(
     ModContext*, const GfxComputeContext* ctx, const void* payload, size_t payloadSize, void*) {
     if (payloadSize != sizeof(ComputePayload) || ctx == nullptr) {
@@ -556,6 +678,12 @@ void on_compute(
     if (ok) {
         WGPUComputePassDescriptor passDesc = WGPU_COMPUTE_PASS_DESCRIPTOR_INIT;
         passDesc.label = {"contact shadows trace", WGPU_STRLEN};
+        const uint32_t slot = data.timedSlot;
+        const bool timed = g_queries != nullptr && slot < static_cast<uint32_t>(kTargetCount);
+        if (timed) {
+            drain_timing(slot);
+            wgpuCommandEncoderWriteTimestamp(ctx->encoder, g_queries, 2 * slot);
+        }
         WGPUComputePassEncoder pass = wgpuCommandEncoderBeginComputePass(ctx->encoder, &passDesc);
         wgpuComputePassEncoderSetPipeline(pass, g_sssPipeline);
         for (uint32_t i = 0; i < count; ++i) {
@@ -565,6 +693,14 @@ void on_compute(
         }
         wgpuComputePassEncoderEnd(pass);
         wgpuComputePassEncoderRelease(pass);
+        if (timed) {
+            wgpuCommandEncoderWriteTimestamp(ctx->encoder, g_queries, 2 * slot + 1);
+            wgpuCommandEncoderResolveQuerySet(
+                ctx->encoder, g_queries, 2 * slot, 2, g_resolveBuffer, 256u * slot);
+            wgpuCommandEncoderCopyBufferToBuffer(
+                ctx->encoder, g_resolveBuffer, 256u * slot, g_readback[slot], 0, 16);
+            g_readbackPending[slot] = true;
+        }
     }
     for (uint32_t i = 0; i < count; ++i) {
         if (groups[i] != nullptr) {
@@ -810,12 +946,48 @@ struct PointPick {
     float reach;
 };
 const LIGHT_INFLUENCE* g_previousPicks[kMaxPointLights] = {};
+
+// Flames flicker their reach (mPow) every frame: the hearth in Link's house read 400 and 500, the
+// big Forest Temple fire 516 to 1500. Smooth it per light so the shadow's extent does not pulse.
+struct ReachCache {
+    const LIGHT_INFLUENCE* light = nullptr;
+    float reach = 0.0f;
+    uint64_t frame = 0;
+};
+ReachCache g_reachCache[16];
+uint64_t g_reachFrame = 0;
+
+float smoothed_reach(const LIGHT_INFLUENCE* light, float raw) {
+    ReachCache* slot = nullptr;
+    ReachCache* oldest = &g_reachCache[0];
+    for (auto& entry : g_reachCache) {
+        if (entry.light == light) {
+            slot = &entry;
+            break;
+        }
+        if (entry.frame < oldest->frame) {
+            oldest = &entry;
+        }
+    }
+    if (slot == nullptr || g_reachFrame - slot->frame > 2) {
+        slot = slot != nullptr ? slot : oldest;
+        *slot = ReachCache{light, raw, g_reachFrame};
+        return raw;
+    }
+    if (slot->frame != g_reachFrame) {
+        slot->reach += (raw - slot->reach) * 0.05f;
+        slot->frame = g_reachFrame;
+    }
+    return slot->reach;
+}
 uint32_t g_pickFingerprint = 0;
 
 // Picks up to maxCount lights whose reach comes near Link (or the camera, without a player): the
 // nearest relative to their reach first. Last frame's picks win ties, so the choice does not flip
 // between two similar lights every frame.
-int pick_point_lights(const CameraInfo& camera, int maxCount, PointPick out[kMaxPointLights]) {
+int pick_point_lights(const CameraInfo& camera, int maxCount, bool preferFront, bool smoothReach,
+    PointPick out[kMaxPointLights]) {
+    ++g_reachFrame;
     SurveyLight lights[105];
     const int count = collect_lights(lights, 105);
     cXyz focus{camera.eye[0], camera.eye[1], camera.eye[2]};
@@ -832,14 +1004,28 @@ int pick_point_lights(const CameraInfo& camera, int maxCount, PointPick out[kMax
         if (!(l.mPow > 1.0f) || !std::isfinite(l.mPow)) {
             continue;
         }
+        const float reach = smoothReach ? smoothed_reach(lights[i].light, l.mPow) : l.mPow;
         const float dx = l.mPosition.x - focus.x;
         const float dy = l.mPosition.y - focus.y;
         const float dz = l.mPosition.z - focus.z;
         const float distance = std::sqrt(dx * dx + dy * dy + dz * dz);
-        if (distance > l.mPow * 3.0f) {
+        if (distance > reach * 3.0f) {
             continue;
         }
-        float score = distance / l.mPow;
+        float score = distance / reach;
+        if (preferFront) {
+            // Depth in front of the camera (view space looks down -Z). A light whose whole reach
+            // is behind the camera lights nothing on screen; one partly behind ranks lower.
+            const float* v = camera.view_from_world;
+            const float viewZ = v[2] * l.mPosition.x + v[6] * l.mPosition.y +
+                                v[10] * l.mPosition.z + v[14];
+            if (-viewZ < -reach) {
+                continue;
+            }
+            if (-viewZ < 0.0f) {
+                score *= 1.5f;
+            }
+        }
         for (const LIGHT_INFLUENCE* previous : g_previousPicks) {
             if (previous == lights[i].light) {
                 score *= 0.8f;
@@ -870,7 +1056,7 @@ int pick_point_lights(const CameraInfo& camera, int maxCount, PointPick out[kMax
             out[k] = out[k - 1];
             bestScore[k] = bestScore[k - 1];
         }
-        out[slot] = PointPick{lights[i].light, {l.mPosition.x, l.mPosition.y, l.mPosition.z}, l.mPow};
+        out[slot] = PointPick{lights[i].light, {l.mPosition.x, l.mPosition.y, l.mPosition.z}, reach};
         bestScore[slot] = score;
         picked = std::min(picked + 1, maxCount);
     }
@@ -898,7 +1084,7 @@ int pick_point_lights(const CameraInfo& camera, int maxCount, PointPick out[kMax
 // `light` is homogeneous: (direction toward the light, 0) for the sun or moon, (world position, 1)
 // for a point light. Bend takes both.
 bool push_trace(const GfxResolvedTargets& resolved, const CameraInfo& camera, const float light[4],
-    int targetIndex, uint32_t debugView) {
+    int targetIndex, uint32_t debugView, float ignoreLightPx, bool timed) {
     if (!ensure_target(targetIndex, resolved.width, resolved.height)) {
         return false;
     }
@@ -958,6 +1144,7 @@ bool push_trace(const GfxResolvedTargets& resolved, const CameraInfo& camera, co
     uniforms.length_ramp_start = rampStart;
     uniforms.length_ramp_end = std::max(rampEnd, rampStart + 1.0f);
     uniforms.length_ramp_enabled = lengthFar != length ? 1.0f : 0.0f;
+    uniforms.ignore_light_px = ignoreLightPx;
     std::memcpy(uniforms.world_from_proj, camera.world_from_proj, sizeof(uniforms.world_from_proj));
     std::memcpy(uniforms.camera_eye, camera.eye, sizeof(uniforms.camera_eye));
 
@@ -978,6 +1165,7 @@ bool push_trace(const GfxResolvedTargets& resolved, const CameraInfo& camera, co
         payload.workgroupsYZ[i][1] = static_cast<uint32_t>(dispatch.WaveCount[2]);
     }
     payload.dispatchCount = static_cast<uint32_t>(dispatchList.DispatchCount);
+    payload.timedSlot = timed ? static_cast<uint32_t>(targetIndex) : kNotTimed;
     return svc_gfx->push_compute(mod_ctx, g_computeType, &payload, sizeof(payload)) == MOD_OK;
 }
 
@@ -1002,7 +1190,43 @@ void on_scene_after_opaque(ModContext*, const GfxStageContext* stageCtx, void*) 
     if (svc_camera->get_camera(mod_ctx, stageCtx->game_view, &camera) != MOD_OK) {
         return;
     }
-    const int64_t requestedDebug = get_int_option(g_cvarDebugView, 0);
+    // Test cycle: after Cycle Start seconds, step through five phases of Cycle Period seconds each
+    // so one game session yields matched frames of every variant. Phase 0 draws nothing; phases
+    // 1-4 draw that many black squares at the top centre so a captured frame names its phase.
+    //   0 off, 1 on, 2 on without the torch fixes, 3 Shadow Mask, 4 Shadow Mask without them.
+    int cyclePhase = -1;
+    const int64_t cycleStart = get_int_option(g_cvarCycleStart, 0);
+    if (cycleStart > 0) {
+        const auto now = std::chrono::steady_clock::now();
+        if (!g_cycleClockStarted) {
+            g_cycleClock = now;
+            g_cycleClockStarted = true;
+        }
+        const double elapsed = std::chrono::duration<double>(now - g_cycleClock).count();
+        const double period =
+            static_cast<double>(std::clamp<int64_t>(get_int_option(g_cvarCyclePeriod, 5), 1, 60));
+        const double into = elapsed - static_cast<double>(cycleStart);
+        if (into >= 0.0 && into < 5.0 * period) {
+            cyclePhase = static_cast<int>(into / period);
+        }
+        if (cyclePhase != g_lastCyclePhase) {
+            g_lastCyclePhase = cyclePhase;
+            char msg[96];
+            std::snprintf(msg, sizeof(msg), "test cycle phase %d at %.1f s", cyclePhase, elapsed);
+            svc_log->info(mod_ctx, msg);
+        }
+    }
+    if (cyclePhase == 0) {
+        return;
+    }
+    // Phases 2 and 4 run without the four torch fixes, for an A/B in the same session.
+    const bool fixes = cyclePhase != 2 && cyclePhase != 4;
+    const int64_t requestedDebug =
+        cyclePhase >= 3 ? 1 : (cyclePhase >= 1 ? 0 : get_int_option(g_cvarDebugView, 0));
+    ++g_timingFrame;
+    log_timing(g_timingFrame);
+    const bool timedFrame =
+        g_queries != nullptr && get_bool_option(g_cvarGpuTiming, false) && g_timingFrame % 30 == 0;
     if (get_bool_option(g_cvarLightSurvey, false) || requestedDebug == 4) {
         // Screen positions in the log use the last resolved size (the render size).
         ++g_surveyFrames;
@@ -1024,7 +1248,8 @@ void on_scene_after_opaque(ModContext*, const GfxStageContext* stageCtx, void*) 
         ? pick_point_lights(camera,
               static_cast<int>(std::clamp<int64_t>(
                   get_int_option(g_cvarMaxPointLights, kMaxPointLights), 0, kMaxPointLights)),
-              picks)
+              fixes && get_bool_option(g_cvarPreferFront, true),
+              fixes && get_bool_option(g_cvarSmoothReach, true), picks)
         : 0;
     if (!sunWanted && pickCount == 0) {
         return;
@@ -1048,13 +1273,34 @@ void on_scene_after_opaque(ModContext*, const GfxStageContext* stageCtx, void*) 
     const uint32_t debugView =
         static_cast<uint32_t>(std::clamp<int64_t>(requestedDebug, 0, 3));
     const float sunLight[4] = {dirToLight[0], dirToLight[1], dirToLight[2], 0.0f};
-    const bool sunTraced = sunWanted && push_trace(resolved, camera, sunLight, 0, debugView);
+    const bool sunTraced =
+        sunWanted && push_trace(resolved, camera, sunLight, 0, debugView, 0.0f, timedFrame);
+    // Fixture lights sit inside their bowls and ovens (the hearth in Link's house is 30 units
+    // below the floor), so the fixture would shadow everything around it. Lift the light toward
+    // the flame and let nothing within Ignore Radius of it cast.
+    const float lift = fixes ? static_cast<float>(std::clamp<int64_t>(
+                                   get_int_option(g_cvarPointLift, 40), 0, 300))
+                             : 0.0f;
+    const float ignoreRadius = fixes ? static_cast<float>(std::clamp<int64_t>(
+                                           get_int_option(g_cvarPointIgnore, 80), 0, 1000))
+                                     : 0.0f;
+    const float focal =
+        camera.proj_from_view[1 * 4 + 1] * 0.5f * static_cast<float>(resolved.height);
     bool pointTraced[kMaxPointLights] = {};
     bool anyPoint = false;
     for (int i = 0; i < pickCount; ++i) {
+        picks[i].position[1] += lift;
         const float pointLight[4] = {
             picks[i].position[0], picks[i].position[1], picks[i].position[2], 1.0f};
-        pointTraced[i] = push_trace(resolved, camera, pointLight, 1 + i, debugView);
+        // Ignore Radius in pixels at the light's own distance (0 when it is behind the camera).
+        const cXyz lightPos{picks[i].position[0], picks[i].position[1], picks[i].position[2]};
+        float sx = 0.0f, sy = 0.0f, sd = 0.0f, sw = 0.0f;
+        const float ignorePx =
+            project_point(camera, lightPos, resolved.width, resolved.height, sx, sy, sd, sw)
+                ? ignoreRadius * focal / sw
+                : 0.0f;
+        pointTraced[i] = push_trace(
+            resolved, camera, pointLight, 1 + i, debugView, ignorePx, timedFrame);
         anyPoint = anyPoint || pointTraced[i];
     }
     if (!sunTraced && !anyPoint) {
@@ -1112,6 +1358,7 @@ void on_scene_after_opaque(ModContext*, const GfxStageContext* stageCtx, void*) 
             200.0f);
     uniforms.has_normals = sceneNormal != nullptr ? 1u : 0u;
     uniforms.debug_mode = debugView;
+    uniforms.cycle_marker = cyclePhase > 0 ? static_cast<uint32_t>(cyclePhase) : 0u;
 
     // Diagnostic: where the light is, so a wrong direction can be told from a tuning problem.
     // Logged when the sun/moon switches and, with Light Log on, every 600 frames.
@@ -1239,6 +1486,18 @@ ModResult build_controls_tab(
     add_number(left, "Max Lights", g_cvarMaxPointLights,
         "How many point lights are traced at once. Each one is another full-screen trace.", 0, 2,
         1, nullptr);
+    add_number(left, "Light Lift", g_cvarPointLift,
+        "Moves each light up toward its flame. The game places fire lights inside their "
+        "braziers and ovens.",
+        0, 300, 10, nullptr);
+    add_number(left, "Ignore Radius", g_cvarPointIgnore,
+        "Nothing within this distance of a light casts its shadow, so the brazier or oven "
+        "holding the flame does not shadow the room.",
+        0, 1000, 10, nullptr);
+    add_toggle(left, "Prefer Lights In View", g_cvarPreferFront,
+        "Skips lights whose reach is entirely behind the camera and ranks lights behind it lower.");
+    add_toggle(left, "Smooth Flicker", g_cvarSmoothReach,
+        "Smooths each flame's flickering reach so its shadow does not pulse.");
 
     svc_ui->pane_add_section(mod_ctx, left, "Length");
     add_number(left, "Near Length", g_cvarLength,
@@ -1289,6 +1548,9 @@ ModResult build_controls_tab(
     add_toggle(right, "Light Survey", g_cvarLightSurvey,
         "Logs the game's point lights (position, colour, power) whenever the room or the set of "
         "lights changes. Light Markers draws them on screen, indoors too.");
+    add_toggle(right, "GPU Timing", g_cvarGpuTiming,
+        "Times each trace every 30th frame and logs the averages. Needs a build with GPU "
+        "timestamps (the profiling host).");
     add_toggle(right, "Light Log", g_cvarLightLog,
         "Writes the sun or moon direction to the log every 600 frames.");
     add_number(right, "Daytime Override", g_cvarDaytimeOverride,
@@ -1384,6 +1646,9 @@ MOD_EXPORT ModResult mod_initialize(ModError* error) {
         {"lightLog", false, &g_cvarLightLog},
         {"lightSurvey", false, &g_cvarLightSurvey},
         {"pointLights", true, &g_cvarPointLights},
+        {"preferFront", true, &g_cvarPreferFront},
+        {"smoothReach", true, &g_cvarSmoothReach},
+        {"gpuTiming", false, &g_cvarGpuTiming},
     };
     for (const auto& opt : boolOptions) {
         result = register_bool_option(opt.name, opt.defaultValue, *opt.handle, error);
@@ -1413,6 +1678,10 @@ MOD_EXPORT ModResult mod_initialize(ModError* error) {
         {"daytimeOverride", -1, &g_cvarDaytimeOverride},
         {"pointStrength", 50, &g_cvarPointStrength},
         {"maxPointLights", 2, &g_cvarMaxPointLights},
+        {"pointLift", 40, &g_cvarPointLift},
+        {"pointIgnoreRadius", 80, &g_cvarPointIgnore},
+        {"cycleStart", 0, &g_cvarCycleStart},
+        {"cyclePeriod", 5, &g_cvarCyclePeriod},
         {"debugMode", 0, &g_cvarDebugView},
     };
     for (const auto& opt : intOptions) {
@@ -1425,6 +1694,7 @@ MOD_EXPORT ModResult mod_initialize(ModError* error) {
     if (svc_gfx->get_device_info(mod_ctx, &g_deviceInfo) != MOD_OK) {
         return mods::set_error(error, MOD_ERROR, "failed to query device info");
     }
+    init_timing();
     if (!build_sss_pipeline()) {
         return mods::set_error(error, MOD_ERROR, "failed to create Contact Shadows trace pipeline");
     }
@@ -1492,6 +1762,29 @@ MOD_EXPORT ModResult mod_shutdown(ModError*) {
     g_cvarIndoorDisable = g_cvarDebugView = 0;
     g_cvarFacingOnly = g_cvarTerminator = g_cvarLightLog = g_cvarDaytimeOverride = 0;
     g_cvarLightSurvey = g_cvarPointLights = g_cvarPointStrength = g_cvarMaxPointLights = 0;
+    g_cvarPointLift = g_cvarPointIgnore = g_cvarPreferFront = g_cvarSmoothReach = 0;
+    g_cvarCycleStart = g_cvarCyclePeriod = g_cvarGpuTiming = 0;
+    g_cycleClockStarted = false;
+    g_lastCyclePhase = -2;
+    g_timingFrame = 0;
+    for (auto& entry : g_reachCache) {
+        entry = ReachCache{};
+    }
+    for (int i = 0; i < kTargetCount; ++i) {
+        if (g_readback[i] != nullptr) {
+            wgpuBufferRelease(g_readback[i]);
+            g_readback[i] = nullptr;
+        }
+        g_readbackPending[i] = false;
+    }
+    if (g_resolveBuffer != nullptr) {
+        wgpuBufferRelease(g_resolveBuffer);
+        g_resolveBuffer = nullptr;
+    }
+    if (g_queries != nullptr) {
+        wgpuQuerySetRelease(g_queries);
+        g_queries = nullptr;
+    }
     for (auto& previous : g_previousPicks) {
         previous = nullptr;
     }
