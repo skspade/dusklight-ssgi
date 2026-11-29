@@ -160,3 +160,24 @@ both, and each light has its own R32Float visibility target (slots 1 and 2).
   Sky Tint applies only to the sun's part.
 - **Indoors.** **Disable Indoors** now turns off only the sun and moon trace; point lights still
   run. With no sun and no light in range, nothing is drawn.
+
+### First in-game results (2026-11-28, build b8d85ea)
+
+- **Link's House.** The hearth light sits at y = −30 inside the stove, below the floor (y ≈ 0). The
+  trace darkens the floor and the rug edge in front of the stove, 4.1% of the frame by more than 10%.
+  Physically, the stove body blocks a light inside it, but the baked look pools warm light there,
+  so the darkening reads wrong.
+- **Forest Temple entrance (wolf Link).** The two picked torches are beside and behind the camera.
+  Shadows land mostly on the wolf, plus a few thin lines on pillar silhouettes. That is 0.7% of the
+  frame, with no visible floor shadow.
+- **Flicker.** `mPow` flickers (the hearth read 400 and 500, the big fire 516 to 1500), so the
+  reach, and sometimes the pick, change from frame to frame.
+- **Cost not measured.** The game renders at 30 fps with frame interpolation off, and gamescope
+  headless gave no GPU load in MangoHud, so frame times cannot isolate the cost. Timing needs WGPU
+  timestamp queries, as in SSILVB's `capture.cpp`, on the profiling host.
+
+Ideas not yet tried:
+- Lift the trace origin to the flame (fixture lights sit inside their bowls and ovens).
+- Prefer lights in front of the camera.
+- Ignore occluders within a radius of the light, so the fixture does not cast.
+- Smooth `mPow` over time.
