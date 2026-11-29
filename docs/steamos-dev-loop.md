@@ -36,8 +36,9 @@ tree for linux-x86_64 in a rootless podman Ubuntu 24.04 container (CI's Linux le
 `~/Projects/ssilvb-phase2/local-build/src/build/mods/<mod>.dusk`. Uncommitted edits are not built.
 Good for testing on this machine; releases still come from CI (all platforms, merged).
 
-1. **Change code** on a branch. The working branch is `contact-shadows`; it holds everything since
-   Phase 2.
+1. **Change code** on a branch off `ssilvb-stability`, the default branch. Since 2026-11-29 it
+   holds everything (the `contact-shadows`, glyph and face-faceting work was fast-forwarded into it).
+   Merge finished branches back into it.
 2. **Check shaders locally:**
    ```
    ~/Projects/ssilvb-phase2/venv/bin/python -I tools/steamos/wgsl_validate.py mods/<mod>/res/*.wgsl

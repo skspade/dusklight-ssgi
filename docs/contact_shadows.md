@@ -1,7 +1,7 @@
 # Contact Shadows
 
-Mod id `dev.automata.contact_shadows`, version 0.7.0. **Experimental.** Built so far only on the
-`contact-shadows` branch and tested only on the SteamOS capture setup (v2.0.3, Vulkan, RX 9070 XT).
+Mod id `dev.automata.contact_shadows`, version 0.7.0. **Experimental.** Developed on the
+`contact-shadows` branch (now in `ssilvb-stability`) and tested only on the SteamOS capture setup (v2.0.3, Vulkan, RX 9070 XT).
 
 ## What it does
 
