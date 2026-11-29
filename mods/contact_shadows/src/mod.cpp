@@ -101,6 +101,8 @@ ConfigVarHandle g_cvarLongShadows = 0;
 ConfigVarHandle g_cvarLongScale = 0;
 ConfigVarHandle g_cvarLongStrength = 0;
 ConfigVarHandle g_cvarCycleBNoLong = 0;
+ConfigVarHandle g_cvarLongBias = 0;
+ConfigVarHandle g_cvarLongIgnoreEdges = 0;
 ConfigVarHandle g_cvarDebugView = 0;
 
 GfxComputeTypeHandle g_computeType = 0;
@@ -1297,10 +1299,21 @@ bool push_trace(WGPUTextureView depth, uint32_t width, uint32_t height, const Ca
         10000.0f;
     uniforms.shadow_contrast =
         static_cast<float>(std::clamp<int64_t>(get_int_option(g_cvarContrast, 4), 1, 8));
-    uniforms.ignore_edge_pixels = get_bool_option(g_cvarIgnoreEdges, false) ? 1u : 0u;
+    // The long trace samples a 1/scale point-sampled depth: grazing ground there is a staircase
+    // that shadows itself in stripes (seen across Ordon's mid-distance field). It gets its own
+    // receiver bias and skips edge pixels; the contact trace keeps the full detail up close.
+    const bool longTrace = targetIndex == kLongTarget;
+    uniforms.ignore_edge_pixels =
+        (longTrace ? get_bool_option(g_cvarLongIgnoreEdges, true)
+                   : get_bool_option(g_cvarIgnoreEdges, false))
+        ? 1u
+        : 0u;
     uniforms.debug_mode = debugView == 2u ? 1u : 0u;
-    uniforms.receiver_bias =
-        static_cast<float>(std::clamp<int64_t>(get_int_option(g_cvarBias, 0), 0, 100)) / 100.0f;
+    uniforms.receiver_bias = static_cast<float>(std::clamp<int64_t>(
+                                 longTrace ? get_int_option(g_cvarLongBias, 30)
+                                           : get_int_option(g_cvarBias, 0),
+                                 0, 100)) /
+                             100.0f;
     // Shadow length (pixels, 60 = the full trace): the falloff forgives depth deltas in proportion
     // to the ray distance, so contact detail keeps full strength while facet-scale banding on
     // curved surfaces fades out. It ramps from the near to the far length with the receiver's
@@ -1826,6 +1839,9 @@ ModResult build_controls_tab(
         nullptr);
     add_number(left, "Long Strength", g_cvarLongStrength,
         "Long-shadow darkening as a share of Strength.", 0, 100, 5, "%");
+    add_number(left, "Long Bias", g_cvarLongBias,
+        "Receiver bias of the long trace. Removes stripes on distant, slanted ground.", 0, 100, 5,
+        "%");
 
     svc_ui->pane_add_section(mod_ctx, left, "Length");
     add_number(left, "Near Length", g_cvarLength,
@@ -1983,6 +1999,7 @@ MOD_EXPORT ModResult mod_initialize(ModError* error) {
         {"cycleBNoFixes", false, &g_cvarCycleBNoFixes},
         {"longShadows", true, &g_cvarLongShadows},
         {"cycleBNoLong", false, &g_cvarCycleBNoLong},
+        {"longIgnoreEdges", true, &g_cvarLongIgnoreEdges},
     };
     for (const auto& opt : boolOptions) {
         result = register_bool_option(opt.name, opt.defaultValue, *opt.handle, error);
@@ -2028,6 +2045,7 @@ MOD_EXPORT ModResult mod_initialize(ModError* error) {
         {"cycleMaskView", 1, &g_cvarCycleMaskView},
         {"longScale", 4, &g_cvarLongScale},
         {"longStrength", 80, &g_cvarLongStrength},
+        {"longBias", 30, &g_cvarLongBias},
         {"debugMode", 0, &g_cvarDebugView},
     };
     for (const auto& opt : intOptions) {
@@ -2124,6 +2142,7 @@ MOD_EXPORT ModResult mod_shutdown(ModError*) {
     g_cvarRelightSun = g_cvarRelightPoint = g_cvarCycleBRelightSun = g_cvarCycleBRelightPoint = 0;
     g_cvarCycleMaskView = 0;
     g_cvarLongShadows = g_cvarLongScale = g_cvarLongStrength = g_cvarCycleBNoLong = 0;
+    g_cvarLongBias = g_cvarLongIgnoreEdges = 0;
     g_cycleClockStarted = false;
     g_lastCyclePhase = -2;
     g_timingFrame = 0;
