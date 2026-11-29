@@ -221,3 +221,19 @@ be told apart from a dark ceiling.
 **GPU Timing** (`gpuTiming`). On a device with `TimestampQuery` (the profiling host), every 30th
 frame each trace pass is timestamped and read back on the next timed frame. The averages and
 maxima are logged every 600 frames as `GPU trace ms`.
+
+### 0.6.0 results (2026-11-28, build 890b4cc, profiling host, one test-cycle session per room)
+
+| Room | Darkened > 10% vs off, with fixes | without fixes | GPU per point trace |
+| :-- | :-- | :-- | :-- |
+| Link's House | 4.6% | 7.5% | 0.214 ms (avg; max 0.216, 98 samples) |
+| Forest Temple entrance | 2.8% | 2.8% | 0.19 ms each, two lights |
+
+- **Link's House.** Light Lift and Ignore Radius remove the dark band on the floor and rug in front
+  of the stove. What remains is grounding under the shelves, the barrel and the table.
+- **Forest Temple.** The fixes remove the thin lines on the pillar silhouettes. The torches the
+  pick chooses sit between the wolf and the camera, so most shadowing lands on the wolf. A faint
+  floor shadow forms beside his feet, weakened by the reach falloff (full at 0.5 × reach, gone at
+  reach) and by the 50% strength.
+- **Cost.** About 0.2 ms per point light at 2560×1440 on the RX 9070 XT, so the two-light maximum
+  adds about 0.4 ms.
