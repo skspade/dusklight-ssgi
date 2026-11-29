@@ -21,7 +21,6 @@
 
 #include "bend_sss_cpu.h"
 #include "celestial_orbit_service.h"
-#include "depth_to_normal_service.h"
 
 #include "JSystem/J3DGraphAnimator/J3DModel.h"
 #include "JSystem/J3DGraphBase/J3DMaterial.h"
@@ -77,10 +76,10 @@ IMPORT_SERVICE(HookService, svc_hook);
 IMPORT_SERVICE(LogService, svc_log);
 // GameService is imported automatically by the SDK under `FEATURES game` (it enforces the game
 // ABI epoch); a manual IMPORT_SERVICE(GameService, ...) here would be a duplicate.
-// Realtime Sun Shadows relies on Depth to Normal for its receiver normals (a hard dependency:
-// the loader disables this mod if the provider is absent). Shadows reconstructs no normals of
-// its own anymore - it only smooths the provider's world-space normal for the bias receivers.
-IMPORT_SERVICE(DepthToNormalService, svc_n2d);
+// Receiver normals come from the host's authored normal snapshot (GfxService 1.3+, through
+// common/gfx_normal_compat.h) on the composite's own resolve. The retired Depth to Normal
+// provider is no longer imported. The depth-derived face normal for the bias is rebuilt in the
+// shader (geometric_normal_at).
 // Celestial Orbit retilts the sun/moon path by rewriting sun_pos / moon_pos, but this mod derives
 // its light direction from the time of day instead of reading those (see compute_light_uncached),
 // so it has to apply the same retilt itself or the shadows would disagree with the visible sun.
@@ -151,6 +150,13 @@ WGPURenderPipeline g_compositePipeline = nullptr;       // multiply blend
 WGPURenderPipeline g_compositeDebugPipeline = nullptr;  // no blend (debug views)
 WGPUBindGroupLayout g_compositeLayout = nullptr;
 WGPUBindGroupLayout g_compositeDebugLayout = nullptr;
+// Layout keys the two composite pipelines were built for. The composite draws into the scene pass
+// (after the opaque lists) and the debug views into the before-HUD pass; the two passes can
+// differ, so each pipeline keeps its own key.
+uint64_t g_compositeKey = 0;
+bool g_compositeKeyValid = false;
+uint64_t g_compositeDebugKey = 0;
+bool g_compositeDebugKeyValid = false;
 WGPUComputePipeline g_sssPipeline = nullptr;  // Bend screen-space shadow trace
 WGPUBindGroupLayout g_sssLayout = nullptr;
 WGPUSampler g_shadowSampler = nullptr;  // non-filtering clamp sampler for the PCF textureGather
@@ -406,8 +412,9 @@ struct ShadowUniforms {
     float attached_shadows;    // 1 = also shadow surfaces facing away from the sun (n.L term)
     float _pad3;
     float _pad4;
+    float world_from_view[16];  // rotates the view-space authored normal into world space
 };
-static_assert(sizeof(ShadowUniforms) == 528);
+static_assert(sizeof(ShadowUniforms) == 592);
 static_assert(sizeof(ShadowUniforms) % 16 == 0);
 
 // Mirror of the WGSL SssUniforms struct (keep in sync with res/bend_sss.wgsl). One slot is
@@ -693,8 +700,8 @@ cXyz sun_moon_offset(float daytime, bool moon) {
     return cXyz{x, y, z};
 }
 
-bool build_composite_pipeline(
-    bool blend, WGPURenderPipeline& outPipeline, WGPUBindGroupLayout& outLayout) {
+bool build_composite_pipeline(const gfx_compat::ScenePassLayout& sceneLayout, bool blend,
+    WGPURenderPipeline& outPipeline, WGPUBindGroupLayout& outLayout) {
     WGPUShaderSourceWGSL wgsl = WGPU_SHADER_SOURCE_WGSL_INIT;
     wgsl.code = {static_cast<const char*>(g_shaderSource.data), g_shaderSource.size};
     WGPUShaderModuleDescriptor moduleDesc = WGPU_SHADER_MODULE_DESCRIPTOR_INIT;
@@ -720,11 +727,8 @@ bool build_composite_pipeline(
     // layout from GfxDeviceInfo, which is a copy of the renderer's logic that goes silently wrong
     // whenever the pass gains an attachment. The extra target comes back write-masked off, so this
     // composite leaves the game's authored normals untouched.
-    gfx_compat::ScenePassLayout layout;
-    if (!gfx_compat::scene_pass_layout(mod_ctx, svc_gfx, g_deviceInfo, layout)) {
-        wgpuShaderModuleRelease(module);
-        return false;
-    }
+    // Built lazily from the pass this draw is recorded into (see ensure_composite_pipeline).
+    gfx_compat::ScenePassLayout layout = sceneLayout;
     if (blend) {
         layout.color_targets[0].blend = &blendState;
     }
@@ -997,13 +1001,49 @@ void on_sss_compute(
 }
 
 // Render worker thread: fullscreen deferred-shadow composite.
+// Builds the composite (blend) or debug pipeline for the pass this draw is recorded into, and
+// rebuilds it when GfxDrawContext::layout.key changes. The scene pass gains a normal attachment at
+// runtime once any mod (VBAO, SMAA, this one) requests normals, and a pipeline built for the old
+// layout is rejected silently, so nothing here may be built at init.
+bool ensure_composite_pipeline(const GfxDrawContext& ctx, bool debug) {
+    WGPURenderPipeline& pipeline = debug ? g_compositeDebugPipeline : g_compositePipeline;
+    WGPUBindGroupLayout& layout = debug ? g_compositeDebugLayout : g_compositeLayout;
+    uint64_t& key = debug ? g_compositeDebugKey : g_compositeKey;
+    bool& keyValid = debug ? g_compositeDebugKeyValid : g_compositeKeyValid;
+    const uint64_t liveKey = gfx_compat::scene_pass_layout_key(ctx);
+    if (keyValid && key == liveKey && pipeline != nullptr) {
+        return true;
+    }
+    if (pipeline != nullptr) {
+        wgpuRenderPipelineRelease(pipeline);
+        pipeline = nullptr;
+    }
+    if (layout != nullptr) {
+        wgpuBindGroupLayoutRelease(layout);
+        layout = nullptr;
+    }
+    keyValid = false;
+    gfx_compat::ScenePassLayout sceneLayout;
+    if (!gfx_compat::scene_pass_layout_for_draw(ctx, g_deviceInfo, sceneLayout) ||
+        !build_composite_pipeline(sceneLayout, !debug, pipeline, layout))
+    {
+        return false;
+    }
+    key = liveKey;
+    keyValid = true;
+    return true;
+}
+
 void on_draw(
     ModContext*, const GfxDrawContext* ctx, const void* payload, size_t payloadSize, void*) {
-    if (payloadSize != sizeof(DrawPayload)) {
+    if (payloadSize != sizeof(DrawPayload) || ctx == nullptr) {
         return;
     }
     DrawPayload data;
     std::memcpy(&data, payload, sizeof(data));
+    if (!ensure_composite_pipeline(*ctx, data.debug_mode != 0)) {
+        return;
+    }
 
     WGPURenderPipeline pipeline =
         data.debug_mode != 0 ? g_compositeDebugPipeline : g_compositePipeline;
@@ -1873,7 +1913,10 @@ bool replay_cascade(const LightCamera& lightCamera, Mtx replayViewMtx,
     g_replayExcludeActive = false;
     j3dSys.reinitGX();
     J3DShape::resetVcdVatCache();
-    restore_game_camera();
+    // The game camera (and with it the GX viewport) is restored only after resolve_pass has ended
+    // the offscreen pass: restored inside it, aurora kept the logical width as its render width in
+    // Deferred Fog and later range-fogged draws were fully fogged (docs/mod-api-notes.md,
+    // "Restore the GX viewport only after an offscreen pass has ended").
 
     GfxResolveDesc resolveDesc = GFX_RESOLVE_DESC_INIT;
     resolveDesc.color = cameraReplayDebug;  // depth-only except the Camera Replay debug view
@@ -2353,20 +2396,10 @@ bool push_sss_dispatches(
     return svc_gfx->push_compute(mod_ctx, g_sssComputeType, &payload, sizeof(payload)) == MOD_OK;
 }
 
-// The receiver normal for this frame: the Depth to Normal provider's buffer, bound directly.
-//
-// There was a bilateral blur here (normal_smooth.wgsl) that existed solely to hide the faceting
-// a depth-reconstructed normal has by construction. Authored normals are smooth at the source, so
-// there is nothing left for it to smooth - and it actively cost: a dense 32-tap separable pass
-// over the full screen plus two full-res rgba32float ping-pong targets, and it flattened the real
-// curvature the bias could have used. Removed. See docs/authored_normals.md.
-WGPUTextureView receiver_normal_view() {
-    DepthToNormalFrame frame = DEPTH_TO_NORMAL_FRAME_INIT;
-    if (svc_n2d->get_frame(mod_ctx, &frame) != MOD_OK) {
-        return nullptr;
-    }
-    return frame.normal;
-}
+// The receiver normal is the host's authored normal snapshot (view space, n * 0.5 + 0.5, alpha 1
+// where the draw had a normal), taken by the composite's own resolve below. The snapshot latches:
+// the first request returns null and enables it from the next frame, and it is absent with MSAA
+// on or on the compatibility renderers. The shader then falls back to the depth-derived normal.
 
 // Game thread: consume the frame's map pass and push the deferred composite draw at the
 // current point in the command stream. With the shadow map disabled the composite still runs
@@ -2422,9 +2455,28 @@ void composite_map_pass(int64_t debugMode) {
         }
     }
 
+    // Receiver normals feed the receiver-plane / slope bias, the normal-offset receiver and the
+    // attached-shadow terminator.
+    //
+    // This condition MUST mirror shadow.wgsl's own guard around `n = world_normal_at(...)`
+    // (rpdb_enabled || slope_bias || normal_offset || attached_shadows). If the shader reads n
+    // while no buffer is bound, world_normal_at falls through to its inline cross reconstruction
+    // and no authored normal reaches the shadow term. Receiver-Plane Bias and Attached Shadows
+    // are both on by default and both read n, so omitting them here once meant that with Slope
+    // Bias and Normal Offset at 0 the shadows silently ran on facet normals.
+    //
+    // The Receiver Normal debug view deliberately does NOT force the buffer on: it shows what the
+    // shadow path actually gets. (mapReady is still bypassed for it so normals stay inspectable
+    // when the map is suppressed, e.g. indoors.)
+    const bool normalConsumers = get_bool_option(g_cvarRpdb, true) ||
+        get_bool_option(g_cvarAttachedShadows, true) ||
+        get_int_option(g_cvarSlopeBias, 2) > 0 || get_int_option(g_cvarNormalOffset, 50) > 0;
+    const bool normalsWanted = normalConsumers && (mapReady || debugMode == 13);
+
     GfxResolveDesc resolveDesc = GFX_RESOLVE_DESC_INIT;
     resolveDesc.color = false;
     resolveDesc.depth = true;
+    gfx_compat::request_normal(resolveDesc, normalsWanted);
     GfxResolvedTargets resolved = GFX_RESOLVED_TARGETS_INIT;
     if (svc_gfx->resolve_pass(mod_ctx, &resolveDesc, &resolved) != MOD_OK ||
         resolved.depth == nullptr)
@@ -2441,32 +2493,13 @@ void composite_map_pass(int64_t debugMode) {
         return;
     }
 
-    // Receiver normals feed the receiver-plane / slope bias, the normal-offset receiver and the
-    // attached-shadow terminator.
-    //
-    // This condition MUST mirror shadow.wgsl's own guard around `n = world_normal_at(...)`
-    // (rpdb_enabled || slope_bias || normal_offset || attached_shadows). If the shader reads n
-    // while no buffer is bound, world_normal_at falls through to its inline cross reconstruction
-    // and NO provider normal - authored or otherwise - reaches the shadow term. Receiver-Plane
-    // Bias and Attached Shadows are both on by default and both read n, so omitting them here
-    // meant that with Slope Bias and Normal Offset at 0 - the natural setup once Receiver-Plane
-    // Bias replaces Slope Bias - the shadows silently ran on facet normals.
-    //
-    // The Receiver Normal debug view deliberately does NOT force the buffer on. Forcing it made
-    // the view report authored normals while the shadow term was still using the inline cross,
-    // which is exactly the kind of lie a debug view must not tell; it now shows what the shadow
-    // path actually gets. (mapReady is still bypassed for it so normals stay inspectable when
-    // the map is suppressed, e.g. indoors.)
-    const bool normalConsumers = get_bool_option(g_cvarRpdb, true) ||
-        get_bool_option(g_cvarAttachedShadows, true) ||
-        get_int_option(g_cvarSlopeBias, 2) > 0 || get_int_option(g_cvarNormalOffset, 50) > 0;
-    const bool normalsWanted = normalConsumers && (mapReady || debugMode == 13);
     const WGPUTextureView receiverNormal =
-        normalsWanted ? receiver_normal_view() : nullptr;
+        normalsWanted ? gfx_compat::resolved_normal(resolved) : nullptr;
     const bool normalsReady = receiverNormal != nullptr;
 
     ShadowUniforms uniforms{};
     std::memcpy(uniforms.world_from_proj, camera.world_from_proj, sizeof(uniforms.world_from_proj));
+    std::memcpy(uniforms.world_from_view, camera.world_from_view, sizeof(uniforms.world_from_view));
     // Bias values are configured in world units along the light direction and normalized by
     // each cascade's own ortho depth range; texel_world and the PCF kernel are also per
     // cascade (a fixed kernel is automatically softer in world units on far cascades, and
@@ -3209,11 +3242,7 @@ MOD_EXPORT ModResult mod_initialize(ModError* error) {
     if (svc_gfx->get_device_info(mod_ctx, &g_deviceInfo) != MOD_OK) {
         return mods::set_error(error, MOD_ERROR, "failed to query device info");
     }
-    if (!build_composite_pipeline(true, g_compositePipeline, g_compositeLayout) ||
-        !build_composite_pipeline(false, g_compositeDebugPipeline, g_compositeDebugLayout))
-    {
-        return mods::set_error(error, MOD_ERROR, "failed to create composite pipeline");
-    }
+    // The composite pipelines are built lazily per pass layout; see ensure_composite_pipeline.
     if (!build_sss_pipeline()) {
         return mods::set_error(
             error, MOD_ERROR, "failed to create screen-space shadow pipeline");
@@ -3324,7 +3353,7 @@ MOD_EXPORT ModResult mod_initialize(ModError* error) {
     }
     if (mods::hook_add_pre<ShapeDrawFast>(svc_hook, on_shape_draw_pre) != MOD_OK) {
         svc_log->warn(mod_ctx,
-            "failed to hook J3DShape::drawFast (missing dusklight.symdb?); Two-Sided Casters "
+            "failed to hook J3DShape::drawFast (not in the game's symbol table?); Two-Sided Casters "
             "will not affect J3D geometry");
     }
     // Packet-level culling (replay light columns, the Link filter, and Main View Culling all
@@ -3333,7 +3362,7 @@ MOD_EXPORT ModResult mod_initialize(ModError* error) {
     // rather than failing the mod.
     if (mods::hook_add_pre<MatPacketDraw>(svc_hook, on_mat_packet_draw_pre) != MOD_OK) {
         svc_log->warn(mod_ctx,
-            "failed to hook J3DMatPacket::draw (missing dusklight.symdb?); packet-level "
+            "failed to hook J3DMatPacket::draw (not in the game's symbol table?); packet-level "
             "culling disabled - per-shape culling still applies");
     } else if (mods::hook_add_post<MatPacketDraw>(svc_hook, on_mat_packet_draw_post) ==
                MOD_OK)
@@ -3416,6 +3445,7 @@ MOD_EXPORT ModResult mod_shutdown(ModError*) {
         wgpuBindGroupLayoutRelease(g_compositeDebugLayout);
         g_compositeDebugLayout = nullptr;
     }
+    g_compositeKeyValid = g_compositeDebugKeyValid = false;
     g_cvarEnabled = g_cvarShadowMap = 0;
     g_cvarMapSize = 0;
     g_cvarNoFrustumClipping = 0;

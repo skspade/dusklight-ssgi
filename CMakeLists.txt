@@ -66,15 +66,10 @@ add_subdirectory(mods/contact_shadows)
 # the new tree and test it in-game; a clean compile does not prove the hooks resolve.
 # contact_shadows is game-linked without hooks: it reads g_env_light and calls dKy_Indoor_check.
 
-# Unreleased mods, kept out of the build until ported to this platform (docs/unreleased/README.md):
-#   realtime_sun_shadows  still use the retired depth_to_normal service (their include path
-#                                 points at a graphics_hub/ directory that no longer exists); they
-#                                 need the gfx_normal_compat.h normals and the layout-key pipeline
-#                                 rebuild first.
-#   celestial_orbit, effect_remover
-#                                 game-linked; their hook targets have not been re-checked against
-#                                 this pin.
-# Re-enable them one at a time.
-# add_subdirectory(mods/celestial_orbit)
-# add_subdirectory(mods/realtime_sun_shadows)
+# Being ported on the contact-shadows branch (2026-11-28). Every hook target of these was checked
+# against v2.0.0 and v2.0.3 (identical); Realtime Sun Shadows now reads the host's authored normals
+# (gfx_normal_compat.h) and builds its composite pipelines per GfxDrawContext::layout.key.
+add_subdirectory(mods/celestial_orbit)
+add_subdirectory(mods/realtime_sun_shadows)
+# Unreleased, kept out of the build until ported (docs/unreleased/README.md):
 # add_subdirectory(mods/effect_remover)

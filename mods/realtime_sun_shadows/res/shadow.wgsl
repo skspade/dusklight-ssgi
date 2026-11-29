@@ -43,7 +43,7 @@ struct Uniforms {
     light_dir_world_x: f32,   // toward the light, world space
     light_dir_world_y: f32,
     light_dir_world_z: f32,
-    smoothed_normals: f32,    // 1 = the receiver-normal buffer (the provider's) is bound
+    smoothed_normals: f32,    // 1 = the authored normal snapshot is bound
     camera_eye_x: f32,        // camera world position (screen-space shadow distance fade)
     camera_eye_y: f32,
     camera_eye_z: f32,
@@ -60,6 +60,7 @@ struct Uniforms {
     attached_shadows: f32,    // 1 = also shadow surfaces facing away from the sun (n.L term)
     _pad3: f32,
     _pad4: f32,
+    world_from_view: mat4x4f, // rotates the view-space authored normal into world space
 }
 
 @group(0) @binding(0) var scene_depth: texture_2d<f32>;
@@ -218,17 +219,17 @@ fn geometric_normal_at(uv: vec2f, world: vec3f, depth: f32, inv_screen: vec2f) -
     return normal / len;
 }
 
-// World-space surface normal for the slope-scaled bias and the normal-offset receiver.
+// World-space surface normal for the normal-offset receiver and the n.L terminator.
 //
-// The normal comes from the bound receiver-normal buffer, sampled with a depth-weighted bilinear
-// so silhouettes stay crisp. That buffer is the Depth to Normal provider's output directly - the
-// game's authored vertex normals where it has them. (A bilateral blur used to sit in between; it
-// existed only to hide depth-reconstruction faceting, which authored normals do not have.)
+// It comes from the host's authored normal snapshot (binding 5): VIEW space, encoded
+// n * 0.5 + 0.5, alpha 1 where the draw supplied a normal. It is read with a depth-weighted
+// bilinear (depths from the scene depth binding, same size) so silhouettes stay crisp, decoded,
+// and rotated into world space with world_from_view. (The retired Depth to Normal provider stored
+// a world-space normal with raw depth in .w; this replaces that decode.)
 //
-// The inline 1px cross below is a LAST-RESORT fallback only: no provider normal this frame, or
-// every bilinear tap rejected at a thin silhouette. It reconstructs the raw facet normal from
-// depth, which is precisely what the provider exists to improve on, so it should be rare. (It
-// used to run whenever Normal Smoothing was 0, which quietly bypassed the provider entirely.)
+// The inline cross below is a LAST-RESORT fallback only: no snapshot this frame (the latch's first
+// frame, MSAA on, compatibility renderers), no authored normal at these texels (alpha 0), or every
+// tap rejected at a thin silhouette.
 //
 // The normal is oriented toward the CAMERA (visible surfaces face it). There is deliberately
 // no light-based flip: mirroring the normal wherever the surface crosses the light terminator
@@ -237,6 +238,7 @@ fn world_normal_at(uv: vec2f, world: vec3f, depth: f32, inv_screen: vec2f) -> ve
     var normal = vec3f(0.0);
     if uniforms.smoothed_normals != 0.0 {
         let size = vec2f(textureDimensions(smooth_normal));
+        let depth_size = vec2<i32>(textureDimensions(scene_depth));
         let coordinates = uv * size - 0.5;
         let base = floor(coordinates);
         let fraction = coordinates - base;
@@ -247,18 +249,21 @@ fn world_normal_at(uv: vec2f, world: vec3f, depth: f32, inv_screen: vec2f) -> ve
             let corner = vec2<i32>(i & 1, i >> 1);
             let texel = clamp(vec2<i32>(base) + corner, vec2<i32>(0i), max_texel);
             let tap = textureLoad(smooth_normal, texel, 0i);
-            if tap.w <= 0.0 {
+            if tap.w < 0.5 {
                 continue;
             }
+            let tap_depth = textureLoad(scene_depth, clamp(texel, vec2<i32>(0i), depth_size - 1i), 0i).r;
             let bilinear = select(1.0 - fraction.x, fraction.x, corner.x == 1) *
                 select(1.0 - fraction.y, fraction.y, corner.y == 1);
-            let dz = (tap.w - depth) / tolerance;
+            let dz = (tap_depth - depth) / tolerance;
             let weight = bilinear * exp2(-dz * dz);
-            normal += tap.xyz * weight;
+            normal += (tap.xyz * 2.0 - 1.0) * weight;
             weight_sum += weight;
         }
         if weight_sum < 1.0e-4 {
             normal = vec3f(0.0); // all taps rejected (thin silhouette): rebuild inline
+        } else {
+            normal = (uniforms.world_from_view * vec4f(normal, 0.0)).xyz;
         }
     }
     if length(normal) < 1.0e-6 {
