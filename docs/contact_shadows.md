@@ -83,7 +83,7 @@ composite.
 | `gpuTiming` | off | trace timings in the log (needs TimestampQuery) |
 | `pointFalloffStart`, `pointFalloffEnd` | 60, 130 | % of reach: full shadow up to start, none from end |
 | `cycleB*` | -1 / off | test cycle B side; see 0.7.0 |
-| `relightSun`, `relightPoint` | 30, 40 % | relight strengths; see 0.8.0 |
+| `relightSun`, `relightPoint` | 30, 30 % | relight strengths; see 0.8.0 |
 | `cycleMaskView` | 1 | debug view used in test-cycle phases 3 and 4 |
 
 ## Tuning notes (2026-11-28, 2560×1440)
@@ -277,13 +277,17 @@ The game bakes its world lighting, so surfaces look the same whichever way the s
 flame sits. Relight adds directional light on top of the baked lighting. It uses the authored
 normals, in the same composite draw as the shadows.
 
-- **Sun and moon** (`relightSun`, 30%). Brightening is `strength × saturate(n·l) × sun
-  visibility × key colour`, where the key colour is warm (1, 0.93, 0.82) by day and cool
-  (0.75, 0.85, 1) under the moon. Surfaces turned away darken by `strength × saturate(−n·l) ×
+- **Sun and moon** (`relightSun`, 30%). This is measured against flat ground:
+  `delta = n·l − l.y`. Brightening is `strength × saturate(delta) × sun visibility × key colour`,
+  where the key colour is warm (1, 0.93, 0.82) by day and cool
+  (0.75, 0.85, 1) under the moon. Surfaces turned away darken by `strength × saturate(−delta) ×
   (1 − 0.5 × sky tint)`, which shifts them toward the sky colour. Strength carries the horizon
   fade and the moon scale. Where the trace found a cast shadow, the sun's brightening is withheld,
-  which deepens the shadow.
-- **Flames** (`relightPoint`, 40%). Up to 8 lights are chosen like the traced ones but without a
+  which deepens the shadow. The first version measured from n·l = 0 and brightened every sunlit
+  field: in Ordon Village at 5 pm, half the frame went more than 10% brighter (mean +15%), which
+  read as an exposure change.
+- **Flames** (`relightPoint`, 30%, down from 40% after the wolf in the Forest Temple looked
+  washed out). Up to 8 lights are chosen like the traced ones but without a
   trace: nearest to Link or the camera relative to their reach, the same lift, flicker smoothing
   and view preference. Each adds `strength × falloff × saturate(n·l) × flame colour` and subtracts
   `0.35 × saturate(−n·l)`. The falloff is the torch-shadow falloff (60–130% of reach).

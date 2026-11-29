@@ -38,7 +38,7 @@ struct Uniforms {
     relight_lights: array<vec4f, 8>,  // world position, reach
     relight_colors: array<vec4f, 8>,  // colour (peak-normalized), unused
     relight_sun_color: vec4f,         // key colour, sun/moon strength (0 = off)
-    relight_back_color: vec4f,        // darkening on the side turned away, unused
+    relight_back_color: vec4f,        // darkening on the side turned away, light's world-up n.l
     relight_params: vec4f,            // point strength, falloff start, falloff end (x reach), count
 }
 
@@ -223,9 +223,13 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4f {
     if has_n {
         let sun_strength = uniforms.relight_sun_color.w;
         if sun_strength > 0.0 {
-            let ndl = dot(n, uniforms.light_view);
-            let lit = saturate(ndl) * sun_visibility;
-            let away = saturate(-ndl);
+            // Relative to flat ground (n = up, whose n.l is the sun's elevation sine in
+            // relight_back_color.w), so open ground keeps the game's brightness and only the
+            // surfaces turned more or less toward the sun than the ground change. Measured from 0
+            // instead, every sunlit field brightened by ~15% (an exposure change, not light).
+            let delta = dot(n, uniforms.light_view) - uniforms.relight_back_color.w;
+            let lit = saturate(delta) * sun_visibility;
+            let away = saturate(-delta);
             relight += sun_strength *
                 (lit * uniforms.relight_sun_color.rgb - away * uniforms.relight_back_color.rgb);
         }

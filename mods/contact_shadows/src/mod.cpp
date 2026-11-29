@@ -202,7 +202,7 @@ struct CompositeUniforms {
     float relight_lights[8][4];   // world position, reach
     float relight_colors[8][4];   // colour (peak-normalized), unused
     float relight_sun_color[4];   // key colour, sun/moon strength (horizon fade baked in)
-    float relight_back_color[4];  // darkening on the side turned away (1 - 0.5 x sky tint)
+    float relight_back_color[4];  // away-side darkening (1 - 0.5 x sky tint), ground n.l
     float relight_params[4];      // point strength, falloff start, falloff end (x reach), count
 };
 static_assert(sizeof(CompositeUniforms) == 1104);
@@ -1390,7 +1390,7 @@ void on_scene_after_opaque(ModContext*, const GfxStageContext* stageCtx, void*) 
                             100.0f;
     const float relightPoint =
         static_cast<float>(std::clamp<int64_t>(
-            sideOption(g_cvarRelightPoint, g_cvarCycleBRelightPoint, 40), 0, 100)) /
+            sideOption(g_cvarRelightPoint, g_cvarCycleBRelightPoint, 30), 0, 100)) /
         100.0f;
     float relightLights[kMaxRelightLights][4] = {};
     float relightColors[kMaxRelightLights][4] = {};
@@ -1484,6 +1484,7 @@ void on_scene_after_opaque(ModContext*, const GfxStageContext* stageCtx, void*) 
         for (int c = 0; c < 3; ++c) {
             uniforms.relight_back_color[c] = 1.0f - 0.5f * sky[c];
         }
+        uniforms.relight_back_color[3] = dirToLight[1];  // n.l of flat ground (world up)
     }
     std::memcpy(uniforms.relight_lights, relightLights, sizeof(relightLights));
     std::memcpy(uniforms.relight_colors, relightColors, sizeof(relightColors));
@@ -1901,7 +1902,7 @@ MOD_EXPORT ModResult mod_initialize(ModError* error) {
         {"cycleBFalloffStart", -1, &g_cvarCycleBFalloffStart},
         {"cycleBFalloffEnd", -1, &g_cvarCycleBFalloffEnd},
         {"relightSun", 30, &g_cvarRelightSun},
-        {"relightPoint", 40, &g_cvarRelightPoint},
+        {"relightPoint", 30, &g_cvarRelightPoint},
         {"cycleBRelightSun", -1, &g_cvarCycleBRelightSun},
         {"cycleBRelightPoint", -1, &g_cvarCycleBRelightPoint},
         {"cycleMaskView", 1, &g_cvarCycleMaskView},
