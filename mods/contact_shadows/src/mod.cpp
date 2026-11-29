@@ -219,6 +219,9 @@ static_assert(std::is_trivially_copyable_v<DrawPayload>);
 // A debug view is staged by the SCENE_AFTER_OPAQUE hook and drawn at FRAME_AFTER_HUD, so nothing
 // drawn later in the frame covers it. Game thread only.
 DrawPayload g_pendingDebugDraw{};
+// Test-cycle phase marker, drawn after everything else (see stage_cycle_marker).
+DrawPayload g_pendingMarkerDraw{};
+bool g_markerDrawPending = false;
 bool g_debugDrawPending = false;
 
 int64_t get_int_option(ConfigVarHandle handle, int64_t fallback) {
@@ -1169,6 +1172,22 @@ bool push_trace(const GfxResolvedTargets& resolved, const CameraInfo& camera, co
     return svc_gfx->push_compute(mod_ctx, g_computeType, &payload, sizeof(payload)) == MOD_OK;
 }
 
+// Test cycle: a black bar at the top centre with `phase` white squares, drawn opaquely after the
+// HUD so the capture script can read the phase from any frame, dark scenes included. Frames
+// outside the cycle have no bar.
+void stage_cycle_marker(int phase, WGPUTextureView anyView) {
+    CompositeUniforms uniforms{};
+    uniforms.debug_mode = 5;
+    uniforms.cycle_marker = static_cast<uint32_t>(phase);
+    GfxRange range{0, 0};
+    if (svc_gfx->push_uniform(mod_ctx, &uniforms, sizeof(uniforms), &range) != MOD_OK) {
+        return;
+    }
+    g_pendingMarkerDraw = DrawPayload{anyView, anyView, anyView, anyView, {anyView, anyView},
+        range.offset, range.size, 5u};
+    g_markerDrawPending = true;
+}
+
 // After the opaque lists and before the translucent lists.
 void on_scene_after_opaque(ModContext*, const GfxStageContext* stageCtx, void*) {
     tick_retired_targets();
@@ -1217,6 +1236,16 @@ void on_scene_after_opaque(ModContext*, const GfxStageContext* stageCtx, void*) 
         }
     }
     if (cyclePhase == 0) {
+        // Off: draw nothing but the marker. Any frame-pooled view satisfies the bindings.
+        GfxResolveDesc markerResolve = GFX_RESOLVE_DESC_INIT;
+        markerResolve.color = false;
+        markerResolve.depth = true;
+        GfxResolvedTargets markerTargets = GFX_RESOLVED_TARGETS_INIT;
+        if (svc_gfx->resolve_pass(mod_ctx, &markerResolve, &markerTargets) == MOD_OK &&
+            markerTargets.depth != nullptr)
+        {
+            stage_cycle_marker(0, markerTargets.depth);
+        }
         return;
     }
     // Phases 2 and 4 run without the four torch fixes, for an A/B in the same session.
@@ -1358,7 +1387,9 @@ void on_scene_after_opaque(ModContext*, const GfxStageContext* stageCtx, void*) 
             200.0f);
     uniforms.has_normals = sceneNormal != nullptr ? 1u : 0u;
     uniforms.debug_mode = debugView;
-    uniforms.cycle_marker = cyclePhase > 0 ? static_cast<uint32_t>(cyclePhase) : 0u;
+    if (cyclePhase > 0) {
+        stage_cycle_marker(cyclePhase, resolved.depth);
+    }
 
     // Diagnostic: where the light is, so a wrong direction can be told from a tuning problem.
     // Logged when the sun/moon switches and, with Light Log on, every 600 frames.
@@ -1406,12 +1437,23 @@ void on_scene_after_opaque(ModContext*, const GfxStageContext* stageCtx, void*) 
 }
 
 // The last stage of the frame: push the staged debug view over the finished frame.
+void push_cycle_marker();
+
 void on_frame_after_hud(ModContext*, const GfxStageContext*, void*) {
     if (!g_debugDrawPending) {
+        push_cycle_marker();
         return;
     }
     g_debugDrawPending = false;
     svc_gfx->push_draw(mod_ctx, g_drawType, &g_pendingDebugDraw, sizeof(g_pendingDebugDraw));
+    push_cycle_marker();
+}
+
+void push_cycle_marker() {
+    if (g_markerDrawPending) {
+        g_markerDrawPending = false;
+        svc_gfx->push_draw(mod_ctx, g_drawType, &g_pendingMarkerDraw, sizeof(g_pendingMarkerDraw));
+    }
 }
 
 // ---- UI -----------------------------------------------------------------------------------------

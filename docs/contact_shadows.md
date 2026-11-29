@@ -213,8 +213,10 @@ mod steps through five phases on its own clock, starting from the first 3D frame
 | 3 | Shadow Mask |
 | 4 | Shadow Mask, fixes off |
 
-Phases 1 to 4 draw that many 12 px black squares at the top centre, so a captured frame shows
-which phase it is. Each phase change is logged.
+During the cycle, a black bar at the top centre (drawn after the HUD) carries one white 12 px
+square per phase number, so any captured frame shows its phase, dark scenes included. Each phase
+change is logged. A first version drew black squares into the scene instead, and they could not
+be told apart from a dark ceiling.
 
 **GPU Timing** (`gpuTiming`). On a device with `TimestampQuery` (the profiling host), every 30th
 frame each trace pass is timestamped and read back on the next timed frame. The averages and
