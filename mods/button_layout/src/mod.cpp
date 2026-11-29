@@ -19,6 +19,11 @@
 //   - pre-hook on J2DScreen::draw for that screen: save each pane's translation, add the offset;
 //   - post-hook on J2DScreen::draw: restore the saved translations.
 //
+// Labels: the north (Y) and south (A) labels keep their original relation to their button. The
+// west (X) label is placed to the left of X, the way Y's label sits in the original layout, and
+// the east (B) label is switched to left-aligned text for that draw and placed to the right of B,
+// so neither runs back across the cluster.
+//
 // The global matrices computed during that draw keep the moved positions, so what the game draws
 // afterwards from them (item counts, the button sparkle) follows the moved buttons.
 //
@@ -29,6 +34,7 @@
 
 #include "JSystem/J2DGraph/J2DPane.h"
 #include "JSystem/J2DGraph/J2DScreen.h"
+#include "JSystem/J2DGraph/J2DTextBox.h"
 #include "d/d_meter2_draw.h"
 #include "mods/service.hpp"
 #include "mods/svc/config.h"
@@ -51,25 +57,55 @@ namespace {
 DEFINE_HOOK(&dMeter2Draw_c::draw, MeterDraw);
 DEFINE_HOOK(&J2DScreen::draw, ScreenDraw);
 
-// One button: the panes that move together and where the button pane sits in the authored layout
-// (its translation under cont_n, centre-based, from zelda_game_image.blo).
+// The panes of one button, all children of `cont_n` in zelda_game_image.blo: the button itself,
+// its item icon (A has none) and its action label.
+enum PaneRole { kRoleButton = 0, kRoleItem, kRoleLabel, kRoleCount };
+
+// Where a button's action label goes once the button has moved. Every label is a 67x21 pane
+// holding five stacked text boxes (fill, outline and shadow layers) that are anchored at their
+// top-right corner and right-aligned, so the text runs leftwards from the anchor.
+enum LabelPlacement {
+    kLabelFollow,  // keep the label's original relation to its button
+    kLabelLeft,    // text ends just left of the button (how Y's label sits in the original layout)
+    kLabelRight,   // text starts just right of the button (left-aligned for the draw)
+};
+
 struct ButtonGroup {
     const char* name;
-    uint64_t tags[3];
-    float homeX;
+    uint64_t tags[kRoleCount];
+    float homeX;  // the button pane's authored position under cont_n (centre-based)
     float homeY;
+    LabelPlacement label;
+    float labelChildX;  // x of the label's text boxes inside the label pane (authored)
+    uint64_t labelText[5];  // the label's text boxes, for kLabelRight
 };
 
 enum Button { kA = 0, kB, kX, kY, kButtonCount };
 
+// Diamond slots: Y north, X west, B east, A south. North and south labels keep their original
+// placement; west and east labels go on the outer side, away from the centre of the cluster.
 const ButtonGroup kGroups[kButtonCount] = {
-    {"A", {MULTI_CHAR('abtn_n'), MULTI_CHAR('a_text_n'), 0}, 4.0f, 10.0f},
-    {"B", {MULTI_CHAR('bbtn_n'), MULTI_CHAR('item_b_n'), MULTI_CHAR('b_text_n')}, -20.0f, 38.0f},
-    {"X", {MULTI_CHAR('xbtn_n'), MULTI_CHAR('item_x_n'), MULTI_CHAR('x_text_n')}, 41.0f, 7.0f},
-    {"Y", {MULTI_CHAR('ybtn_n'), MULTI_CHAR('item_y_n'), MULTI_CHAR('y_text_n')}, -9.0f, -26.0f},
+    {"A", {MULTI_CHAR('abtn_n'), 0, MULTI_CHAR('a_text_n')}, 4.0f, 10.0f, kLabelFollow, 8.0f, {}},
+    {"B", {MULTI_CHAR('bbtn_n'), MULTI_CHAR('item_b_n'), MULTI_CHAR('b_text_n')}, -20.0f, 38.0f,
+        kLabelRight, 8.0f,
+        {MULTI_CHAR('cont_bt1'), MULTI_CHAR('cont_bt2'), MULTI_CHAR('cont_bt3'),
+            MULTI_CHAR('cont_bt4'), MULTI_CHAR('cont_bt')}},
+    {"X", {MULTI_CHAR('xbtn_n'), MULTI_CHAR('item_x_n'), MULTI_CHAR('x_text_n')}, 41.0f, 7.0f,
+        kLabelLeft, 28.0f, {}},
+    {"Y", {MULTI_CHAR('ybtn_n'), MULTI_CHAR('item_y_n'), MULTI_CHAR('y_text_n')}, -9.0f, -26.0f,
+        kLabelFollow, 8.0f, {}},
 };
 
-constexpr int kMaxPanes = kButtonCount * 3;
+// The original relation of Y's label to the Y button (y_text_n minus ybtn_n, text boxes at x 8):
+// the text's right edge sits 10 units left of the button centre, vertically centred on it.
+constexpr float kLabelLeftDX = -18.0f;
+constexpr float kLabelDY = -2.0f;
+constexpr float kLabelGap = 20.0f;        // from "ends 10 left of centre" to "starts 10 right"
+constexpr float kTextBoxWidth = 200.0f;   // authored width of every label text box
+
+constexpr uint16_t kTextBoxTypeId = 19;   // J2DTextBox::getTypeID()
+constexpr uint8_t kHBindMask = 0x0C;      // J2DTextBox::mFlags bits 2-3: horizontal binding
+constexpr uint8_t kHBindLeft = 2 << 2;    // HBIND_LEFT
 
 // Centre of the diamond: the centre of the ornamental ring (`uzu_n`) the GameCube layout wraps
 // around A, so the four buttons sit evenly around it.
@@ -92,17 +128,21 @@ J2DScreen* g_meterScreen = nullptr;  // set for the duration of dMeter2Draw_c::d
 
 // Panes looked up once per screen instance (the HUD screen is rebuilt on some scene loads).
 J2DScreen* g_cachedScreen = nullptr;
-J2DPane* g_panes[kMaxPanes] = {};
-int g_paneButton[kMaxPanes] = {};
-int g_paneCount = 0;
+J2DPane* g_panes[kButtonCount][kRoleCount] = {};
+J2DTextBox* g_text[kButtonCount][5] = {};
 bool g_cacheValid = false;
 
-// Translations saved by the pre-hook and restored by the post-hook.
+// State saved by the pre-hook and restored by the post-hook.
 J2DScreen* g_appliedScreen = nullptr;
-float g_savedX[kMaxPanes] = {};
-float g_savedY[kMaxPanes] = {};
+float g_savedX[kButtonCount][kRoleCount] = {};
+float g_savedY[kButtonCount][kRoleCount] = {};
+uint8_t g_savedFlags[kButtonCount][5] = {};
 
 bool g_loggedLayout = false;
+
+void log_info(const char* message) {
+    svc_log->info(mod_ctx, message);
+}
 
 bool get_bool_option(ConfigVarHandle handle, bool fallback) {
     bool value = fallback;
@@ -138,43 +178,58 @@ void refresh_state() {
     }
 }
 
+bool missing_pane(const char* button, const char* what) {
+    char message[160];
+    std::snprintf(message, sizeof(message),
+        "button_layout: HUD %s for button %s not found; leaving the layout alone", what, button);
+    svc_log->warn(mod_ctx, message);
+    return false;
+}
+
 // Looks up every pane of every group in `screen`. All-or-nothing: a layout that lacks any of
 // them is not the one this mod was written against, so nothing is moved.
 bool build_cache(J2DScreen* screen) {
     g_cachedScreen = screen;
-    g_paneCount = 0;
     g_cacheValid = false;
     for (int b = 0; b < kButtonCount; b++) {
-        for (uint64_t tag : kGroups[b].tags) {
-            if (tag == 0) {
+        const ButtonGroup& group = kGroups[b];
+        for (int role = 0; role < kRoleCount; role++) {
+            g_panes[b][role] = nullptr;
+            if (group.tags[role] == 0) {
                 continue;
             }
-            J2DPane* pane = screen->search(tag);
-            if (pane == nullptr) {
-                char message[128];
-                std::snprintf(message, sizeof(message),
-                    "button_layout: HUD pane for button %s not found; leaving the layout alone",
-                    kGroups[b].name);
-                svc_log->warn(mod_ctx, message);
-                return false;
+            g_panes[b][role] = screen->search(group.tags[role]);
+            if (g_panes[b][role] == nullptr) {
+                return missing_pane(group.name, "pane");
             }
-            g_panes[g_paneCount] = pane;
-            g_paneButton[g_paneCount] = b;
-            g_paneCount++;
+        }
+        for (int t = 0; t < 5; t++) {
+            g_text[b][t] = nullptr;
+            if (group.labelText[t] == 0) {
+                continue;
+            }
+            J2DPane* pane = screen->search(group.labelText[t]);
+            if (pane == nullptr || pane->getTypeID() != kTextBoxTypeId) {
+                return missing_pane(group.name, "label text box");
+            }
+            g_text[b][t] = static_cast<J2DTextBox*>(pane);
         }
     }
     g_cacheValid = true;
 
     if (!g_loggedLayout) {
-        // Diagnostic: the authored button positions this mod assumes, as the game sees them. If
-        // these disagree with kGroups[].home*, the offsets are wrong for this disc.
+        // Diagnostic: the live positions and label scales this mod starts from. If the button
+        // positions disagree with kGroups[].home*, the offsets are wrong for this disc.
         g_loggedLayout = true;
-        for (int i = 0; i < g_paneCount; i++) {
-            const J2DPane* pane = g_panes[i];
-            char message[128];
-            std::snprintf(message, sizeof(message), "button_layout: %s pane %d at (%.1f, %.1f)",
-                kGroups[g_paneButton[i]].name, i, pane->getTranslateX(), pane->getTranslateY());
-            svc_log->info(mod_ctx, message);
+        for (int b = 0; b < kButtonCount; b++) {
+            const J2DPane* button = g_panes[b][kRoleButton];
+            const J2DPane* label = g_panes[b][kRoleLabel];
+            char message[160];
+            std::snprintf(message, sizeof(message),
+                "button_layout: %s button at (%.1f, %.1f), label at (%.1f, %.1f) scale %.2f",
+                kGroups[b].name, button->getTranslateX(), button->getTranslateY(),
+                label->getTranslateX(), label->getTranslateY(), label->getScaleX());
+            log_info(message);
         }
     }
     return true;
@@ -202,12 +257,47 @@ HookAction on_screen_draw_pre(ModContext*, void* args, void*, void*) {
         return HOOK_CONTINUE;
     }
 
-    for (int i = 0; i < g_paneCount; i++) {
-        J2DPane* pane = g_panes[i];
-        const int b = g_paneButton[i];
-        g_savedX[i] = pane->getTranslateX();
-        g_savedY[i] = pane->getTranslateY();
-        pane->translate(g_savedX[i] + g_offsetX[b], g_savedY[i] + g_offsetY[b]);
+    for (int b = 0; b < kButtonCount; b++) {
+        const ButtonGroup& group = kGroups[b];
+        for (int role = 0; role < kRoleCount; role++) {
+            if (J2DPane* pane = g_panes[b][role]) {
+                g_savedX[b][role] = pane->getTranslateX();
+                g_savedY[b][role] = pane->getTranslateY();
+            }
+        }
+
+        // The button and its item keep their relation; the button's live position already
+        // includes whatever the game applied this frame (talk mode, tuning offsets).
+        const float buttonX = g_savedX[b][kRoleButton] + g_offsetX[b];
+        const float buttonY = g_savedY[b][kRoleButton] + g_offsetY[b];
+        g_panes[b][kRoleButton]->translate(buttonX, buttonY);
+        if (J2DPane* item = g_panes[b][kRoleItem]) {
+            item->translate(g_savedX[b][kRoleItem] + g_offsetX[b],
+                g_savedY[b][kRoleItem] + g_offsetY[b]);
+        }
+
+        J2DPane* label = g_panes[b][kRoleLabel];
+        const float childShift = group.labelChildX - 8.0f;  // relative to Y's label layout
+        switch (group.label) {
+        case kLabelFollow:
+            label->translate(g_savedX[b][kRoleLabel] + g_offsetX[b],
+                g_savedY[b][kRoleLabel] + g_offsetY[b]);
+            break;
+        case kLabelLeft:
+            label->translate(buttonX + kLabelLeftDX - childShift, buttonY + kLabelDY);
+            break;
+        case kLabelRight:
+            label->translate(buttonX + kLabelLeftDX - childShift + kLabelGap +
+                    kTextBoxWidth * label->getScaleX(),
+                buttonY + kLabelDY);
+            for (int t = 0; t < 5; t++) {
+                if (J2DTextBox* text = g_text[b][t]) {
+                    g_savedFlags[b][t] = text->mFlags;
+                    text->mFlags = static_cast<uint8_t>((text->mFlags & ~kHBindMask) | kHBindLeft);
+                }
+            }
+            break;
+        }
     }
     g_appliedScreen = screen;
     return HOOK_CONTINUE;
@@ -217,8 +307,19 @@ void restore_panes() {
     if (g_appliedScreen == nullptr) {
         return;
     }
-    for (int i = 0; i < g_paneCount; i++) {
-        g_panes[i]->translate(g_savedX[i], g_savedY[i]);
+    for (int b = 0; b < kButtonCount; b++) {
+        for (int role = 0; role < kRoleCount; role++) {
+            if (J2DPane* pane = g_panes[b][role]) {
+                pane->translate(g_savedX[b][role], g_savedY[b][role]);
+            }
+        }
+        if (kGroups[b].label == kLabelRight) {
+            for (int t = 0; t < 5; t++) {
+                if (J2DTextBox* text = g_text[b][t]) {
+                    text->mFlags = g_savedFlags[b][t];
+                }
+            }
+        }
     }
     g_appliedScreen = nullptr;
 }
@@ -310,7 +411,6 @@ MOD_EXPORT ModResult mod_shutdown(ModError*) {
     g_meterScreen = nullptr;
     g_cachedScreen = nullptr;
     g_cacheValid = false;
-    g_paneCount = 0;
     g_cvarDiamond = 0;
     g_cvarSpacing = 0;
     return MOD_OK;
