@@ -58,7 +58,7 @@ struct Uniforms {
     shadow_tint_strength: f32,  // 0 = neutral gray shadow, 1 = full sky tint
     terminator_band: f32,     // half-width (in n.L) of the light/shadow transition ramp
     attached_shadows: f32,    // 1 = also shadow surfaces facing away from the sun (n.L term)
-    _pad3: f32,
+    smooth_terminator: f32,   // 1 = drop the map's self-shadow on facets turned from the light
     _pad4: f32,
     world_from_view: mat4x4f, // rotates the view-space authored normal into world space
 }
@@ -499,6 +499,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4f {
         var ndl = 0.0;            // shading n.L: terminator + normal-offset sin scaling
         var tan_t = 0.0;
         var light_facing = 1.0;
+        var geom_facing = 1.0;    // the same ramp on the face normal (Smooth Terminator)
         // KEEP MIRRORED with `normalConsumers` in mod.cpp, which decides whether the receiver
         // normal buffer is bound at all. If this condition is true and the host did not bind,
         // world_normal_at silently returns the inline cross reconstruction - the failure is
@@ -522,6 +523,11 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4f {
             // shadow below. Wider band = softer light/shadow boundary on curved surfaces.
             let band = max(uniforms.terminator_band, 0.02);
             light_facing = smoothstep(-band, band, ndl);
+            // The same question asked of the TRIANGLE: 0 once its face normal is turned more than
+            // `band` away from the light, 1 from edge-on toward the light. It reaches 1 earlier
+            // than light_facing, so on flat geometry (n == n_geom) min(light_facing, geom_facing)
+            // is exactly light_facing and nothing changes there.
+            geom_facing = smoothstep(-band, 0.0, dot(n_geom, light_dir));
             // Slope bias is a GEOMETRIC term: how steeply the actual triangle is tilted away
             // from the light decides how much depth margin one texel of footprint needs. Taking
             // it from the shading normal mis-sizes the margin on every facet whose true slope
@@ -644,7 +650,22 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4f {
             //
             // The sum is genuinely monotone in both inputs (d/dm = f >= 0, d/df = m - 1 <= 0),
             // which max() is not in f, and stays within [0,1] because m <= 1.
-            map_occlusion = map_occlusion * light_facing;
+            //
+            // Smooth Terminator: the map is ALSO faded by the face normal. A low-poly curved
+            // surface (a face, a neck) is a ring of flat triangles around the terminator. The
+            // smooth shading normal says the surface still faces the sun, but every triangle whose
+            // face normal is turned away is shadowed in the map by the mesh itself: the map sees
+            // the polygons, not the smooth surface they approximate. So the lit side of the
+            // terminator broke into alternating lit and shadowed triangles - the faceted faces in
+            // cutscenes (docs/research/face-faceting.md). On those triangles the map's verdict is
+            // the tessellation shadowing itself, so it is dropped and the smooth n.L term above
+            // decides. The cost is that a real cast shadow on such a triangle is lost too; those
+            // triangles only exist within a facet's angle of the terminator.
+            var map_weight = light_facing;
+            if uniforms.smooth_terminator != 0.0 {
+                map_weight = min(light_facing, geom_facing);
+            }
+            map_occlusion = map_occlusion * map_weight;
             occlusion = saturate(map_occlusion + (1.0 - light_facing));
         }
 
