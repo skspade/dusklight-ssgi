@@ -117,6 +117,7 @@ ConfigVarHandle g_cvarSssFade = 0;
 ConfigVarHandle g_cvarSssFadeStart = 0;
 ConfigVarHandle g_cvarSssFadeEnd = 0;
 ConfigVarHandle g_cvarIndoorDisable = 0;
+ConfigVarHandle g_cvarIndoorContact = 0;
 ConfigVarHandle g_cvarTwoSidedCasters = 0;
 ConfigVarHandle g_cvarCascadeCount = 0;
 ConfigVarHandle g_cvarCascadeNearPct = 0;
@@ -2450,6 +2451,12 @@ void composite_map_pass(int64_t debugMode) {
         {
             return;
         }
+        // Indoors the sun direction means nothing (the light is torches, lamps and windows), so
+        // a sun-direction screen-space trace there darkens walls arbitrarily. Contact Shadows
+        // covers interiors with its torch traces. Indoor Contact turns the old behaviour back on.
+        if (mapWanted == false && indoor_blocked() && !get_bool_option(g_cvarIndoorContact, false)) {
+            return;
+        }
         if (!compute_light(dirToLight, fade)) {
             return;
         }
@@ -2863,8 +2870,10 @@ ModResult build_controls_tab(
         "single-sided geometry (level-edge walls, roofs) that faces away from the sun.");
     add_toggle(left, "Disable Map Indoors", g_cvarIndoorDisable,
         "Turns the shadow MAP off in interior spaces (which read as fully shadowed under a "
-        "sky-light map) and restores the game's own shadows there. Screen-space shadows still "
-        "run indoors.");
+        "sky-light map) and restores the game's own shadows there.");
+    add_toggle(left, "Indoor Contact Shadows", g_cvarIndoorContact,
+        "Runs the sun-direction screen-space shadows indoors when the map is off there. Off by "
+        "default: indoors the light is not the sun.");
 
     // Link Cascade: the optional player-focused high-resolution map.
     svc_ui->pane_add_section(mod_ctx, left, "Link Cascade");
@@ -3175,6 +3184,10 @@ MOD_EXPORT ModResult mod_initialize(ModError* error) {
     if (result != MOD_OK) {
         return result;
     }
+    result = register_bool_option("indoorContact", false, g_cvarIndoorContact, error);
+    if (result != MOD_OK) {
+        return result;
+    }
     result = register_bool_option("twoSidedCasters", true, g_cvarTwoSidedCasters, error);
     if (result != MOD_OK) {
         return result;
@@ -3457,7 +3470,7 @@ MOD_EXPORT ModResult mod_shutdown(ModError*) {
         g_cvarSssLength = g_cvarSssIgnoreEdges = 0;
     g_cvarSssLengthFar = g_cvarSssLengthRampStart = g_cvarSssLengthRampEnd = 0;
     g_cvarSssFade = g_cvarSssFadeStart = g_cvarSssFadeEnd = 0;
-    g_cvarIndoorDisable = g_cvarTwoSidedCasters = 0;
+    g_cvarIndoorDisable = g_cvarTwoSidedCasters = g_cvarIndoorContact = 0;
     g_cvarCascadeCount = g_cvarCascadeNearPct = g_cvarCascadeMidPct = g_cvarCascadeBlend = 0;
     g_cvarCascadeCull = g_cvarCascadeEdgeFade = g_cvarCasterMinTexels = 0;
     g_replayCullMinRadius = 0.0f;
