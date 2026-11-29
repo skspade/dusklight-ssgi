@@ -85,6 +85,7 @@ composite.
 | `cycleB*` | -1 / off | test cycle B side; see 0.7.0 |
 | `relightSun`, `relightPoint` | 30, 30 % | relight strengths; see 0.8.0 |
 | `cycleMaskView` | 1 | debug view used in test-cycle phases 3 and 4 |
+| `longShadows`, `longScale`, `longStrength` | on, 4, 80 % | long-shadow trace; see 0.9.0 |
 
 ## Tuning notes (2026-11-28, 2560×1440)
 
@@ -312,3 +313,25 @@ normals, in the same composite draw as the shadows.
   back darken, and the open ground stays as painted.
 - **Forest Temple.** Floor and pillar faces near the torches beside the camera warm up.
 - **Characters are relit too** (see the caveat above).
+
+## Long shadows (0.9.0)
+
+Bend's trace reaches 60 render pixels, so a fence shadows the ground beside it but never throws a
+shadow across a path. With `longShadows` on (default), the sun gets a second trace:
+
+- **Downsample.** `res/downsample.wgsl` point-samples the depth snapshot at the centre of each
+  `longScale` × `longScale` block (default 4) into an R32Float target (slot 4). Point sampling is
+  used, not min/max, so every low-res texel is a real surface depth.
+- **Trace.** The unchanged Bend shader and dispatch builder run on that target, with the viewport
+  set to the low-res size, into slot 3. Its 60 samples span 60 × scale screen pixels, about 240
+  at the default.
+- **Composite.** A depth-aware upsample reads the 4 nearest low-res texels. Each is weighted
+  bilinearly and by `1 / (1 + (Δdepth / 2% of depth)²)`. When no texel matches, the result is lit,
+  so a silhouette's shadow does not bleed across depth edges. The sun term becomes
+  `max(strength × contact occlusion, far_strength × long occlusion) × facing`, where
+  `far_strength = strength × longStrength` (default 80%). The sun's relight brightening is
+  withheld under either shadow.
+- **Debug and cycle.** Raw Trace (debug view 3) includes the long trace. The test cycle's B side
+  drops it with `cycleBNoLong`.
+- **Limits.** Off-screen objects still cast nothing. Thin casters can drop out of the 1/4-res
+  depth, but the contact trace keeps them at contact.

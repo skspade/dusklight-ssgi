@@ -97,6 +97,10 @@ ConfigVarHandle g_cvarRelightPoint = 0;
 ConfigVarHandle g_cvarCycleBRelightSun = 0;
 ConfigVarHandle g_cvarCycleBRelightPoint = 0;
 ConfigVarHandle g_cvarCycleMaskView = 0;
+ConfigVarHandle g_cvarLongShadows = 0;
+ConfigVarHandle g_cvarLongScale = 0;
+ConfigVarHandle g_cvarLongStrength = 0;
+ConfigVarHandle g_cvarCycleBNoLong = 0;
 ConfigVarHandle g_cvarDebugView = 0;
 
 GfxComputeTypeHandle g_computeType = 0;
@@ -106,6 +110,9 @@ GfxStageHookHandle g_afterHudHook = 0;
 UiWindowHandle g_controlsWindow = 0;
 
 ResourceBuffer g_sssSource = RESOURCE_BUFFER_INIT;
+ResourceBuffer g_downsampleSource = RESOURCE_BUFFER_INIT;
+WGPUComputePipeline g_downsamplePipeline = nullptr;
+WGPUBindGroupLayout g_downsampleLayout = nullptr;
 ResourceBuffer g_compositeSource = RESOURCE_BUFFER_INIT;
 
 GfxDeviceInfo g_deviceInfo = GFX_DEVICE_INFO_INIT;
@@ -130,7 +137,10 @@ struct SssTarget {
 };
 // Slot 0 is the sun or moon trace; slots 1 and 2 are the point lights (torches, fires, lantern).
 constexpr int kMaxPointLights = 2;
-constexpr int kTargetCount = 1 + kMaxPointLights;
+// Slot 3 is the long-shadow trace (sun, low resolution); slot 4 the low-resolution depth it reads.
+constexpr int kLongTarget = 1 + kMaxPointLights;
+constexpr int kLowDepthTarget = kLongTarget + 1;
+constexpr int kTargetCount = kLowDepthTarget + 1;
 SssTarget g_targets[kTargetCount];
 struct RetiredTarget {
     SssTarget target;
@@ -196,7 +206,8 @@ struct CompositeUniforms {
     float point_params[kMaxPointLights][4];  // strength, traced, falloff start, end (x reach)
     uint32_t sun_active;                     // 1 = the sun/moon trace ran this frame
     uint32_t cycle_marker;  // test cycle: squares drawn at the top centre to identify the phase
-    uint32_t point_pad[2];
+    uint32_t far_active;  // 1 = the long-shadow trace ran this frame
+    float far_strength;   // long-shadow darkening (sun strength x Long Strength)
     // Relight: directional light from the sun/moon and from up to kMaxRelightLights flames,
     // applied with the authored normals on top of the game's baked lighting.
     float relight_lights[8][4];   // world position, reach
@@ -216,6 +227,7 @@ struct ComputePayload {
     uint32_t uniformOffsets[8];   // one uniform slot per dispatch
     uint32_t workgroupsYZ[8][2];  // dispatch X is always the 64-group wavefront dimension
     uint32_t timedSlot;           // GPU timing: query slot (target index), or kNotTimed
+    uint32_t downsample;          // 1 = depth downsample: sceneDepth -> shadowOut (low-res depth)
 };
 constexpr uint32_t kNotTimed = 0xFFFFFFFFu;
 static_assert(sizeof(ComputePayload) <= GFX_INLINE_DRAW_PAYLOAD_SIZE);
@@ -227,6 +239,8 @@ struct DrawPayload {
     WGPUTextureView sceneNormal;   // frame-pooled normal snapshot, or the depth view as a stand-in
     WGPUTextureView sceneColor;    // frame-pooled colour snapshot (Light Markers), else depth view
     WGPUTextureView pointShadow[kMaxPointLights];  // point-light visibility, else depth view
+    WGPUTextureView longShadow;    // long-shadow visibility (low res), else depth view
+    WGPUTextureView lowDepth;      // its low-res depth, else depth view
     uint32_t uniform_offset;
     uint32_t uniform_size;
     uint32_t debug_view;
@@ -386,6 +400,24 @@ WGPUShaderModule create_shader_module(const char* label, const ResourceBuffer& s
     moduleDesc.nextInChain = &wgsl.chain;
     moduleDesc.label = {label, WGPU_STRLEN};
     return wgpuDeviceCreateShaderModule(g_deviceInfo.device, &moduleDesc);
+}
+
+bool build_downsample_pipeline() {
+    WGPUShaderModule module = create_shader_module("contact shadows downsample", g_downsampleSource);
+    if (module == nullptr) {
+        return false;
+    }
+    WGPUComputePipelineDescriptor pipelineDesc = WGPU_COMPUTE_PIPELINE_DESCRIPTOR_INIT;
+    pipelineDesc.label = {"contact shadows downsample", WGPU_STRLEN};
+    pipelineDesc.compute.module = module;
+    pipelineDesc.compute.entryPoint = {"cs_main", WGPU_STRLEN};
+    g_downsamplePipeline = wgpuDeviceCreateComputePipeline(g_deviceInfo.device, &pipelineDesc);
+    wgpuShaderModuleRelease(module);
+    if (g_downsamplePipeline == nullptr) {
+        return false;
+    }
+    g_downsampleLayout = wgpuComputePipelineGetBindGroupLayout(g_downsamplePipeline, 0);
+    return g_downsampleLayout != nullptr;
 }
 
 bool build_sss_pipeline() {
@@ -646,7 +678,7 @@ void log_timing(uint64_t frame) {
     char msg[256];
     int length = std::snprintf(msg, sizeof(msg), "GPU trace ms (avg/max/samples):");
     bool any = false;
-    static const char* kNames[kTargetCount] = {"sun", "point0", "point1"};
+    static const char* kNames[kTargetCount] = {"sun", "point0", "point1", "long", "downsample"};
     for (int i = 0; i < kTargetCount && length > 0 && length < static_cast<int>(sizeof(msg)); ++i) {
         const uint32_t count = g_timeCount[i].exchange(0, std::memory_order_relaxed);
         const uint64_t sum = g_timeSumNs[i].exchange(0, std::memory_order_relaxed);
@@ -671,6 +703,37 @@ void on_compute(
     }
     ComputePayload data;
     std::memcpy(&data, payload, sizeof(data));
+    if (data.downsample != 0) {
+        if (data.sceneDepth == nullptr || data.shadowOut == nullptr ||
+            g_downsamplePipeline == nullptr)
+        {
+            return;
+        }
+        WGPUBindGroupEntry entries[2] = {WGPU_BIND_GROUP_ENTRY_INIT, WGPU_BIND_GROUP_ENTRY_INIT};
+        entries[0].binding = 0;
+        entries[0].textureView = data.sceneDepth;
+        entries[1].binding = 1;
+        entries[1].textureView = data.shadowOut;
+        WGPUBindGroupDescriptor bindGroupDesc = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
+        bindGroupDesc.layout = g_downsampleLayout;
+        bindGroupDesc.entryCount = 2;
+        bindGroupDesc.entries = entries;
+        WGPUBindGroup group = wgpuDeviceCreateBindGroup(ctx->device, &bindGroupDesc);
+        if (group == nullptr) {
+            return;
+        }
+        WGPUComputePassDescriptor passDesc = WGPU_COMPUTE_PASS_DESCRIPTOR_INIT;
+        passDesc.label = {"contact shadows downsample", WGPU_STRLEN};
+        WGPUComputePassEncoder pass = wgpuCommandEncoderBeginComputePass(ctx->encoder, &passDesc);
+        wgpuComputePassEncoderSetPipeline(pass, g_downsamplePipeline);
+        wgpuComputePassEncoderSetBindGroup(pass, 0, group, 0, nullptr);
+        wgpuComputePassEncoderDispatchWorkgroups(
+            pass, data.workgroupsYZ[0][0], data.workgroupsYZ[0][1], 1);
+        wgpuComputePassEncoderEnd(pass);
+        wgpuComputePassEncoderRelease(pass);
+        wgpuBindGroupRelease(group);
+        return;
+    }
     const uint32_t count = std::min<uint32_t>(data.dispatchCount, 8u);
     if (data.sceneDepth == nullptr || data.shadowOut == nullptr || g_sssPipeline == nullptr ||
         count == 0)
@@ -746,13 +809,15 @@ void on_draw(
     WGPUBindGroupLayout layout = data.debug_view != 0 ? g_compositeDebugLayout : g_compositeLayout;
     if (data.sceneDepth == nullptr || data.screenShadow == nullptr || data.sceneNormal == nullptr ||
         data.sceneColor == nullptr || data.pointShadow[0] == nullptr ||
-        data.pointShadow[1] == nullptr || pipeline == nullptr)
+        data.pointShadow[1] == nullptr || data.longShadow == nullptr || data.lowDepth == nullptr ||
+        pipeline == nullptr)
     {
         return;
     }
-    WGPUBindGroupEntry entries[7] = {WGPU_BIND_GROUP_ENTRY_INIT, WGPU_BIND_GROUP_ENTRY_INIT,
+    WGPUBindGroupEntry entries[9] = {WGPU_BIND_GROUP_ENTRY_INIT, WGPU_BIND_GROUP_ENTRY_INIT,
         WGPU_BIND_GROUP_ENTRY_INIT, WGPU_BIND_GROUP_ENTRY_INIT, WGPU_BIND_GROUP_ENTRY_INIT,
-        WGPU_BIND_GROUP_ENTRY_INIT, WGPU_BIND_GROUP_ENTRY_INIT};
+        WGPU_BIND_GROUP_ENTRY_INIT, WGPU_BIND_GROUP_ENTRY_INIT, WGPU_BIND_GROUP_ENTRY_INIT,
+        WGPU_BIND_GROUP_ENTRY_INIT};
     entries[0].binding = 0;
     entries[0].textureView = data.sceneDepth;
     entries[1].binding = 1;
@@ -769,9 +834,13 @@ void on_draw(
     entries[5].textureView = data.pointShadow[0];
     entries[6].binding = 6;
     entries[6].textureView = data.pointShadow[1];
+    entries[7].binding = 7;
+    entries[7].textureView = data.longShadow;
+    entries[8].binding = 8;
+    entries[8].textureView = data.lowDepth;
     WGPUBindGroupDescriptor bindGroupDesc = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
     bindGroupDesc.layout = layout;
-    bindGroupDesc.entryCount = 7;
+    bindGroupDesc.entryCount = 9;
     bindGroupDesc.entries = entries;
     WGPUBindGroup bindGroup = wgpuDeviceCreateBindGroup(ctx->device, &bindGroupDesc);
     if (bindGroup == nullptr) {
@@ -950,7 +1019,8 @@ void push_light_markers(const CameraInfo& camera) {
         return;
     }
     g_pendingDebugDraw = DrawPayload{resolved.depth, resolved.depth, resolved.depth, resolved.color,
-        {resolved.depth, resolved.depth}, uniformRange.offset, uniformRange.size, 4u};
+        {resolved.depth, resolved.depth}, resolved.depth, resolved.depth, uniformRange.offset,
+        uniformRange.size, 4u};
     g_debugDrawPending = true;
 }
 
@@ -1183,13 +1253,15 @@ int pick_relight_lights(const CameraInfo& camera, bool preferFront, bool smoothR
 
 // `light` is homogeneous: (direction toward the light, 0) for the sun or moon, (world position, 1)
 // for a point light. Bend takes both.
-bool push_trace(const GfxResolvedTargets& resolved, const CameraInfo& camera, const float light[4],
-    int targetIndex, uint32_t debugView, float ignoreLightPx, bool timed) {
-    if (!ensure_target(targetIndex, resolved.width, resolved.height)) {
+bool push_trace(WGPUTextureView depth, uint32_t width, uint32_t height, const CameraInfo& camera,
+    const float light[4], int targetIndex, uint32_t debugView, float ignoreLightPx, bool timed) {
+    if (!ensure_target(targetIndex, width, height)) {
         return false;
     }
-    g_lastWidth = resolved.width;
-    g_lastHeight = resolved.height;
+    if (targetIndex != kLongTarget) {
+        g_lastWidth = width;
+        g_lastHeight = height;
+    }
     // Homogeneous light coordinate: proj_from_world x light (column-major, column vectors).
     float lightProjection[4];
     for (int r = 0; r < 4; ++r) {
@@ -1198,7 +1270,7 @@ bool push_trace(const GfxResolvedTargets& resolved, const CameraInfo& camera, co
                              camera.proj_from_world[2 * 4 + r] * light[2] +
                              camera.proj_from_world[3 * 4 + r] * light[3];
     }
-    int viewport[2] = {static_cast<int>(resolved.width), static_cast<int>(resolved.height)};
+    int viewport[2] = {static_cast<int>(width), static_cast<int>(height)};
     int minBounds[2] = {0, 0};
     int maxBounds[2] = {viewport[0], viewport[1]};
     const Bend::DispatchList dispatchList =
@@ -1249,7 +1321,7 @@ bool push_trace(const GfxResolvedTargets& resolved, const CameraInfo& camera, co
     std::memcpy(uniforms.camera_eye, camera.eye, sizeof(uniforms.camera_eye));
 
     ComputePayload payload{};
-    payload.sceneDepth = resolved.depth;
+    payload.sceneDepth = depth;
     payload.shadowOut = g_targets[targetIndex].view;
     for (int i = 0; i < dispatchList.DispatchCount; ++i) {
         const Bend::DispatchData& dispatch = dispatchList.Dispatch[i];
@@ -1281,7 +1353,7 @@ void stage_cycle_marker(int phase, WGPUTextureView anyView) {
         return;
     }
     g_pendingMarkerDraw = DrawPayload{anyView, anyView, anyView, anyView, {anyView, anyView},
-        range.offset, range.size, 5u};
+        anyView, anyView, range.offset, range.size, 5u};
     g_markerDrawPending = true;
 }
 
@@ -1428,7 +1500,32 @@ void on_scene_after_opaque(ModContext*, const GfxStageContext* stageCtx, void*) 
         requestedDebug == 6 ? 6u : static_cast<uint32_t>(std::clamp<int64_t>(requestedDebug, 0, 3));
     const float sunLight[4] = {dirToLight[0], dirToLight[1], dirToLight[2], 0.0f};
     const bool sunTraced =
-        sunWanted && push_trace(resolved, camera, sunLight, 0, debugView, 0.0f, timedFrame);
+        sunWanted && push_trace(resolved.depth, resolved.width, resolved.height, camera, sunLight,
+                         0, debugView, 0.0f, timedFrame);
+    // Long shadows: the same trace on a 1/Long Scale depth, so its 60 samples reach 60 x scale
+    // screen pixels. Sun only; the composite upsamples it with depth awareness.
+    const bool longWanted = sunTraced && get_bool_option(g_cvarLongShadows, true) &&
+                            !(sideB && get_bool_option(g_cvarCycleBNoLong, false));
+    bool longTraced = false;
+    if (longWanted) {
+        const uint32_t scale =
+            static_cast<uint32_t>(std::clamp<int64_t>(get_int_option(g_cvarLongScale, 4), 2, 8));
+        const uint32_t lowWidth = std::max(resolved.width / scale, 16u);
+        const uint32_t lowHeight = std::max(resolved.height / scale, 16u);
+        if (ensure_target(kLowDepthTarget, lowWidth, lowHeight)) {
+            ComputePayload downsample{};
+            downsample.sceneDepth = resolved.depth;
+            downsample.shadowOut = g_targets[kLowDepthTarget].view;
+            downsample.downsample = 1;
+            downsample.workgroupsYZ[0][0] = (lowWidth + 7) / 8;
+            downsample.workgroupsYZ[0][1] = (lowHeight + 7) / 8;
+            downsample.timedSlot = kNotTimed;
+            longTraced = svc_gfx->push_compute(
+                             mod_ctx, g_computeType, &downsample, sizeof(downsample)) == MOD_OK &&
+                         push_trace(g_targets[kLowDepthTarget].view, lowWidth, lowHeight, camera,
+                             sunLight, kLongTarget, debugView, 0.0f, timedFrame);
+        }
+    }
     // Fixture lights sit inside their bowls and ovens (the hearth in Link's house is 30 units
     // below the floor), so the fixture would shadow everything around it. Lift the light toward
     // the flame and let nothing within Ignore Radius of it cast.
@@ -1453,8 +1550,8 @@ void on_scene_after_opaque(ModContext*, const GfxStageContext* stageCtx, void*) 
             project_point(camera, lightPos, resolved.width, resolved.height, sx, sy, sd, sw)
                 ? ignoreRadius * focal / sw
                 : 0.0f;
-        pointTraced[i] = push_trace(
-            resolved, camera, pointLight, 1 + i, debugView, ignorePx, timedFrame);
+        pointTraced[i] = push_trace(resolved.depth, resolved.width, resolved.height, camera,
+            pointLight, 1 + i, debugView, ignorePx, timedFrame);
         anyPoint = anyPoint || pointTraced[i];
     }
     if (!sunTraced && !anyPoint && !sunRelight && relightCount == 0) {
@@ -1473,6 +1570,12 @@ void on_scene_after_opaque(ModContext*, const GfxStageContext* stageCtx, void*) 
               static_cast<float>(std::clamp<int64_t>(get_int_option(g_cvarStrength, 50), 0, 100)) /
               100.0f;
     uniforms.sun_active = sunTraced ? 1u : 0u;
+    uniforms.far_active = longTraced ? 1u : 0u;
+    uniforms.far_strength = longTraced
+        ? uniforms.strength *
+              static_cast<float>(std::clamp<int64_t>(get_int_option(g_cvarLongStrength, 80), 0, 100)) /
+              100.0f
+        : 0.0f;
     // Relight. Sun key colour: warm by day, cool by moonlight; the side turned away darkens toward
     // the sky colour. Both fade at the horizon like the shadows.
     if (sunRelight) {
@@ -1584,7 +1687,9 @@ void on_scene_after_opaque(ModContext*, const GfxStageContext* stageCtx, void*) 
         sceneNormal != nullptr ? sceneNormal : resolved.depth, resolved.depth,
         {pointTraced[0] ? g_targets[1].view : resolved.depth,
             pointTraced[1] ? g_targets[2].view : resolved.depth},
-        uniformRange.offset, uniformRange.size, debugView};
+        longTraced ? g_targets[kLongTarget].view : resolved.depth,
+        longTraced ? g_targets[kLowDepthTarget].view : resolved.depth, uniformRange.offset,
+        uniformRange.size, debugView};
     if (debugView != 0) {
         g_pendingDebugDraw = drawPayload;
         g_debugDrawPending = true;
@@ -1711,6 +1816,16 @@ ModResult build_controls_tab(
         "Skips lights whose reach is entirely behind the camera and ranks lights behind it lower.");
     add_toggle(left, "Smooth Flicker", g_cvarSmoothReach,
         "Smooths each flame's flickering reach so its shadow does not pulse.");
+
+    svc_ui->pane_add_section(mod_ctx, left, "Long Shadows");
+    add_toggle(left, "Long Shadows", g_cvarLongShadows,
+        "A second sun trace at low resolution, so fences, trees and buildings cast shadows "
+        "several times longer than the contact trace reaches.");
+    add_number(left, "Long Scale", g_cvarLongScale,
+        "Resolution divisor of the long trace. 4 reaches about 240 screen pixels.", 2, 8, 1,
+        nullptr);
+    add_number(left, "Long Strength", g_cvarLongStrength,
+        "Long-shadow darkening as a share of Strength.", 0, 100, 5, "%");
 
     svc_ui->pane_add_section(mod_ctx, left, "Length");
     add_number(left, "Near Length", g_cvarLength,
@@ -1840,6 +1955,9 @@ extern "C" {
 MOD_EXPORT ModResult mod_initialize(ModError* error) {
     ModResult result = svc_resource->load(mod_ctx, "bend_sss.wgsl", &g_sssSource);
     if (result == MOD_OK) {
+        result = svc_resource->load(mod_ctx, "downsample.wgsl", &g_downsampleSource);
+    }
+    if (result == MOD_OK) {
         result = svc_resource->load(mod_ctx, "composite.wgsl", &g_compositeSource);
     }
     if (result != MOD_OK) {
@@ -1863,6 +1981,8 @@ MOD_EXPORT ModResult mod_initialize(ModError* error) {
         {"smoothReach", true, &g_cvarSmoothReach},
         {"gpuTiming", false, &g_cvarGpuTiming},
         {"cycleBNoFixes", false, &g_cvarCycleBNoFixes},
+        {"longShadows", true, &g_cvarLongShadows},
+        {"cycleBNoLong", false, &g_cvarCycleBNoLong},
     };
     for (const auto& opt : boolOptions) {
         result = register_bool_option(opt.name, opt.defaultValue, *opt.handle, error);
@@ -1906,6 +2026,8 @@ MOD_EXPORT ModResult mod_initialize(ModError* error) {
         {"cycleBRelightSun", -1, &g_cvarCycleBRelightSun},
         {"cycleBRelightPoint", -1, &g_cvarCycleBRelightPoint},
         {"cycleMaskView", 1, &g_cvarCycleMaskView},
+        {"longScale", 4, &g_cvarLongScale},
+        {"longStrength", 80, &g_cvarLongStrength},
         {"debugMode", 0, &g_cvarDebugView},
     };
     for (const auto& opt : intOptions) {
@@ -1919,7 +2041,7 @@ MOD_EXPORT ModResult mod_initialize(ModError* error) {
         return mods::set_error(error, MOD_ERROR, "failed to query device info");
     }
     init_timing();
-    if (!build_sss_pipeline()) {
+    if (!build_sss_pipeline() || !build_downsample_pipeline()) {
         return mods::set_error(error, MOD_ERROR, "failed to create Contact Shadows trace pipeline");
     }
     // The composite pipelines are built lazily; see ensure_composite_pipelines.
@@ -1962,6 +2084,15 @@ MOD_EXPORT ModResult mod_update(ModError*) { return MOD_OK; }
 
 MOD_EXPORT ModResult mod_shutdown(ModError*) {
     svc_resource->free(mod_ctx, &g_sssSource);
+    svc_resource->free(mod_ctx, &g_downsampleSource);
+    if (g_downsamplePipeline != nullptr) {
+        wgpuComputePipelineRelease(g_downsamplePipeline);
+        g_downsamplePipeline = nullptr;
+    }
+    if (g_downsampleLayout != nullptr) {
+        wgpuBindGroupLayoutRelease(g_downsampleLayout);
+        g_downsampleLayout = nullptr;
+    }
     svc_resource->free(mod_ctx, &g_compositeSource);
     for (auto& target : g_targets) {
         release_target(target);
@@ -1992,6 +2123,7 @@ MOD_EXPORT ModResult mod_shutdown(ModError*) {
     g_cvarCycleBStrength = g_cvarCycleBFalloffStart = g_cvarCycleBFalloffEnd = 0;
     g_cvarRelightSun = g_cvarRelightPoint = g_cvarCycleBRelightSun = g_cvarCycleBRelightPoint = 0;
     g_cvarCycleMaskView = 0;
+    g_cvarLongShadows = g_cvarLongScale = g_cvarLongStrength = g_cvarCycleBNoLong = 0;
     g_cycleClockStarted = false;
     g_lastCyclePhase = -2;
     g_timingFrame = 0;

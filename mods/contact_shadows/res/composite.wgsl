@@ -33,8 +33,8 @@ struct Uniforms {
     point_params: array<vec4f, 2>,  // strength, traced (1/0), falloff start, falloff end (x reach)
     sun_active: u32,                // 1 = the sun/moon trace ran (screen_shadow is real)
     cycle_marker: u32,              // test cycle phase (debug_mode 5): white squares in the marker bar
-    point_pad1: u32,
-    point_pad2: u32,
+    far_active: u32,                // 1 = the long-shadow trace ran (far_shadow is real)
+    far_strength: f32,              // long-shadow darkening
     relight_lights: array<vec4f, 8>,  // world position, reach
     relight_colors: array<vec4f, 8>,  // colour (peak-normalized), unused
     relight_sun_color: vec4f,         // key colour, sun/moon strength (0 = off)
@@ -54,6 +54,37 @@ struct Uniforms {
 // a light that was not traced (point_params.y = 0; never read then).
 @group(0) @binding(5) var point_shadow0: texture_2d<f32>;
 @group(0) @binding(6) var point_shadow1: texture_2d<f32>;
+// Long-shadow visibility and the low-res depth it was traced on (1/Long Scale resolution); the
+// depth view stands in for both when it did not run (far_active = 0; never read then).
+@group(0) @binding(7) var far_shadow: texture_2d<f32>;
+@group(0) @binding(8) var low_depth: texture_2d<f32>;
+
+// Depth-aware upsample of the long-shadow visibility: the four nearest low-res texels, weighted
+// bilinearly and by how close each one's depth is to this pixel's, so a silhouette's shadow does
+// not bleed onto the background behind it (or the reverse). No similar texel: no long shadow.
+fn far_visibility(uv: vec2f, depth: f32) -> f32 {
+    let size = vec2i(textureDimensions(low_depth));
+    let p = uv * vec2f(size) - 0.5;
+    let base = vec2i(floor(p));
+    let f = fract(p);
+    var sum = 0.0;
+    var weight = 0.0;
+    for (var dy = 0; dy < 2; dy++) {
+        for (var dx = 0; dx < 2; dx++) {
+            let t = clamp(base + vec2i(dx, dy), vec2i(0), size - 1i);
+            let d = textureLoad(low_depth, t, 0).r;
+            let bilinear = select(1.0 - f.x, f.x, dx == 1) * select(1.0 - f.y, f.y, dy == 1);
+            let relative = abs(d - depth) / max(depth * 0.02, 1.0e-7);
+            let w = bilinear / (1.0 + relative * relative);
+            sum += w * textureLoad(far_shadow, t, 0).r;
+            weight += w;
+        }
+    }
+    if weight < 1.0e-3 {
+        return 1.0;
+    }
+    return sum / weight;
+}
 
 // Light Markers: the game's point lights over a dimmed scene. A filled disc is a light in front of
 // the geometry at its pixel, a ring one hidden behind it; the thin circle is its reach (power).
@@ -142,6 +173,13 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4f {
                 v = min(v, load_visibility(i, in.uv));
             }
         }
+        if uniforms.far_active != 0u && uniforms.debug_mode == 3u {
+            let d = textureLoad(
+                scene_depth, texel_at(in.uv, vec2i(textureDimensions(scene_depth))), 0).r;
+            if d > 0.0 {
+                v = min(v, far_visibility(in.uv, d));
+            }
+        }
         return vec4f(v, v, v, 1.0);
     }
     let depth = textureLoad(
@@ -176,8 +214,14 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4f {
     if has_n {
         sun_facing = smoothstep(0.0, uniforms.facing_band, dot(n, uniforms.light_view));
     }
-    // Sun or moon: Strength (with horizon fade and moon scale) is 0 when it was not traced.
-    let sun_term = uniforms.strength * saturate(1.0 - sun_visibility) * sun_facing;
+    // Sun or moon: Strength (with horizon fade and moon scale) is 0 when it was not traced. The
+    // long trace adds the shadow beyond the contact trace's reach, at its own strength.
+    var far_vis = 1.0;
+    if uniforms.far_active != 0u {
+        far_vis = far_visibility(in.uv, depth);
+    }
+    let sun_term = max(uniforms.strength * saturate(1.0 - sun_visibility),
+        uniforms.far_strength * saturate(1.0 - far_vis)) * sun_facing;
 
     // Point lights: shadowed only within the light's reach, fading out over its outer half, and
     // only on surfaces turned toward that light.
@@ -228,7 +272,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4f {
             // surfaces turned more or less toward the sun than the ground change. Measured from 0
             // instead, every sunlit field brightened by ~15% (an exposure change, not light).
             let delta = dot(n, uniforms.light_view) - uniforms.relight_back_color.w;
-            let lit = saturate(delta) * sun_visibility;
+            let lit = saturate(delta) * min(sun_visibility, far_vis);
             let away = saturate(-delta);
             relight += sun_strength *
                 (lit * uniforms.relight_sun_color.rgb - away * uniforms.relight_back_color.rgb);
